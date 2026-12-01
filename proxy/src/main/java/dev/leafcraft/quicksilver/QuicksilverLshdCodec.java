@@ -22,8 +22,19 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.zip.CRC32C;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Binary {@code LSHD} v1 ({@code 0x4C534844}) frame codec wire-compatible with GoldLeaf's
@@ -37,6 +48,17 @@ public final class QuicksilverLshdCodec {
   public static final byte PEER_FRAME_VERSION = 1;
   public static final byte FRAME_LEASE_SYNC = 0x13;
   public static final byte FRAME_PLAYER_HANDOFF = 0x14;
+  public static final byte FRAME_SHARD_HEARTBEAT_LOAD = 0x1D;
+  public static final byte FRAME_CLUSTER_MEMBERSHIP_SYNC = 0x1F;
+  public static final int AUTH_HMAC_TAG_BYTES = 16;
+  public static final int NODE_FLAG_DRAINING = 1 << 0;
+  public static final int NODE_FLAG_EMPTY_DISK_BOOTSTRAP = 1 << 1;
+  public static final int MEMBER_STATE_ACTIVE = 0;
+  public static final int MEMBER_STATE_DRAINING = 1;
+  public static final int MEMBER_STATE_SUSPECT = 2;
+  public static final int MAX_SHARD_MEMBERS = 512;
+  public static final int MAX_PROXY_MEMBERS = 64;
+  public static final int MAX_DUPLICATE_KICKS = 128;
   public static final int MAX_UDP_DATAGRAM_BYTES = 65_507;
 
   private QuicksilverLshdCodec() {
@@ -217,6 +239,553 @@ public final class QuicksilverLshdCodec {
           worldId, playerId, sourceShardId, targetShardId, targetChunkX, targetChunkZ);
     } catch (final IllegalArgumentException ex) {
       throw new IOException("Invalid LSHD PlayerHandoff payload: " + ex.getMessage(), ex);
+    }
+  }
+
+  /**
+   * Decoded {@code 0x1D} shard heartbeat and load telemetry frame wire-compatible with
+   * GoldLeaf's {@code goldleaf-ADR-036} A.1.2 layout.
+   */
+  public record ShardHeartbeatLoad(
+      String nodeId,
+      String localeGroup,
+      String mcHost,
+      int mcPort,
+      String lshdHost,
+      int lshdPort,
+      long membershipEpoch,
+      long frameSeq,
+      int msptMeanMicros,
+      int msptP95Micros,
+      int activePlayers,
+      int localRegionsOwned,
+      long nvmeFreeMb,
+      int capacityWeightMilli,
+      int softPlayerCap,
+      int msptSoftCeilingMicros,
+      int nodeFlags,
+      long timestampMillis
+  ) {
+    /**
+     * Returns {@code true} if the shard advertised {@code NODE_FLAG_DRAINING}.
+     */
+    public boolean isDraining() {
+      return (this.nodeFlags & NODE_FLAG_DRAINING) != 0;
+    }
+
+    /**
+     * Composite load score per {@code goldleaf-ADR-036} §3.1.3.
+     */
+    public double computeLoadScore() {
+      final double msptMean = this.msptMeanMicros / 1_000.0D;
+      final double msptP95 = this.msptP95Micros / 1_000.0D;
+      final double msptCeiling = this.msptSoftCeilingMicros / 1_000.0D;
+      double score = msptMean + 0.35D * msptP95 + 0.25D * this.activePlayers;
+      if (this.activePlayers >= this.softPlayerCap || msptMean >= msptCeiling) {
+        score += 100.0D;
+      }
+      return score;
+    }
+  }
+
+  /**
+   * Encodes a {@code 0x1D} {@link ShardHeartbeatLoad} frame wrapped in the {@code A.1.1}
+   * CRC-32C + HMAC-SHA256 authenticated envelope.
+   *
+   * @param heartbeat     heartbeat payload
+   * @param clusterSecret shared cluster secret (empty permitted only for static loopback)
+   * @return encoded frame bytes
+   * @throws IOException if validation or encoding fails
+   */
+  public static byte[] encodeShardHeartbeatLoad(
+      final ShardHeartbeatLoad heartbeat,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    Objects.requireNonNull(heartbeat, "heartbeat");
+    validateHeartbeat(heartbeat);
+    final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(160);
+    try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+      body.writeUTF(heartbeat.nodeId());
+      body.writeUTF(heartbeat.localeGroup().toLowerCase(Locale.ROOT));
+      body.writeUTF(heartbeat.mcHost());
+      body.writeShort(heartbeat.mcPort());
+      body.writeUTF(heartbeat.lshdHost());
+      body.writeShort(heartbeat.lshdPort());
+      body.writeLong(heartbeat.membershipEpoch());
+      body.writeLong(heartbeat.frameSeq());
+      body.writeInt(heartbeat.msptMeanMicros());
+      body.writeInt(heartbeat.msptP95Micros());
+      body.writeInt(heartbeat.activePlayers());
+      body.writeInt(heartbeat.localRegionsOwned());
+      body.writeLong(heartbeat.nvmeFreeMb());
+      body.writeInt(heartbeat.capacityWeightMilli());
+      body.writeInt(heartbeat.softPlayerCap());
+      body.writeInt(heartbeat.msptSoftCeilingMicros());
+      body.writeByte(heartbeat.nodeFlags() & 0xFF);
+      body.writeLong(heartbeat.timestampMillis());
+    }
+    return wrapAuthenticatedEnvelope(FRAME_SHARD_HEARTBEAT_LOAD, bodyBuf.toByteArray(), clusterSecret);
+  }
+
+  /**
+   * Decodes and authenticates a {@code 0x1D} {@link ShardHeartbeatLoad} frame fail-closed
+   * ({@code S-004}).
+   *
+   * @param frameBytes    raw datagram bytes
+   * @param clusterSecret expected shared cluster secret
+   * @return decoded heartbeat
+   * @throws IOException if malformed, CRC mismatch, or HMAC verification fails
+   */
+  public static ShardHeartbeatLoad decodeShardHeartbeatLoad(
+      final byte[] frameBytes,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    final byte[] bodyBytes = unwrapAuthenticatedEnvelope(
+        frameBytes, FRAME_SHARD_HEARTBEAT_LOAD, clusterSecret);
+    final ByteArrayInputStream bais = new ByteArrayInputStream(bodyBytes);
+    try (DataInputStream body = new DataInputStream(bais)) {
+      final String nodeId = body.readUTF();
+      final String localeGroup = body.readUTF();
+      final String mcHost = body.readUTF();
+      final int mcPort = body.readUnsignedShort();
+      final String lshdHost = body.readUTF();
+      final int lshdPort = body.readUnsignedShort();
+      final long membershipEpoch = body.readLong();
+      final long frameSeq = body.readLong();
+      final int msptMeanMicros = body.readInt();
+      final int msptP95Micros = body.readInt();
+      final int activePlayers = body.readInt();
+      final int localRegionsOwned = body.readInt();
+      final long nvmeFreeMb = body.readLong();
+      final int capacityWeightMilli = body.readInt();
+      final int softPlayerCap = body.readInt();
+      final int msptSoftCeilingMicros = body.readInt();
+      final int nodeFlags = body.readUnsignedByte();
+      final long timestampMillis = body.readLong();
+      if (bais.available() != 0) {
+        throw new IOException("Unexpected trailing bytes in 0x1D heartbeat: " + bais.available());
+      }
+      final ShardHeartbeatLoad decoded = new ShardHeartbeatLoad(
+          nodeId, localeGroup, mcHost, mcPort, lshdHost, lshdPort,
+          membershipEpoch, frameSeq, msptMeanMicros, msptP95Micros,
+          activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeightMilli,
+          softPlayerCap, msptSoftCeilingMicros, nodeFlags, timestampMillis);
+      validateHeartbeat(decoded);
+      return decoded;
+    }
+  }
+
+  private static void validateHeartbeat(final ShardHeartbeatLoad hb) throws IOException {
+    if (hb.nodeId() == null || hb.nodeId().isBlank() || hb.nodeId().length() > 64) {
+      throw new IOException("Invalid 0x1D nodeId: " + hb.nodeId());
+    }
+    if (hb.localeGroup() == null || hb.localeGroup().isBlank() || hb.localeGroup().length() > 32) {
+      throw new IOException("Invalid 0x1D localeGroup: " + hb.localeGroup());
+    }
+    if (hb.mcHost() == null || hb.lshdHost() == null) {
+      throw new IOException("0x1D host fields must not be null");
+    }
+    if (hb.mcPort() < 1 || hb.mcPort() > 65_535 || hb.lshdPort() < 1 || hb.lshdPort() > 65_535) {
+      throw new IOException("Invalid 0x1D port");
+    }
+    if (hb.membershipEpoch() < 0L || hb.frameSeq() <= 0L) {
+      throw new IOException("Invalid 0x1D epoch/seq");
+    }
+    if (hb.msptMeanMicros() < 0 || hb.msptP95Micros() < 0 || hb.activePlayers() < 0
+        || hb.localRegionsOwned() < 0 || hb.nvmeFreeMb() < 0L) {
+      throw new IOException("Invalid 0x1D negative load metric");
+    }
+    if (hb.capacityWeightMilli() < 250 || hb.capacityWeightMilli() > 16_000) {
+      throw new IOException("Invalid 0x1D capacityWeightMilli: " + hb.capacityWeightMilli());
+    }
+    if (hb.softPlayerCap() <= 0 || hb.msptSoftCeilingMicros() <= 0) {
+      throw new IOException("Invalid 0x1D saturation caps");
+    }
+  }
+
+  /**
+   * Shard member record carried in {@code 0x1F} ({@code goldleaf-ADR-036} A.1.4).
+   */
+  public record ShardMemberRecord(
+      String nodeId,
+      String localeGroup,
+      String mcHost,
+      int mcPort,
+      String lshdHost,
+      int lshdPort,
+      int capacityWeightMilli,
+      int state,
+      long lastHeartbeatMillis
+  ) {
+  }
+
+  /**
+   * Proxy member record carried in {@code 0x1F} ({@code goldleaf-ADR-036} A.1.4).
+   */
+  public record ProxyMemberRecord(
+      String proxyId,
+      String localeGroup,
+      String lshdHost,
+      int lshdPort,
+      String publicHost,
+      int publicPort,
+      int activePlayers,
+      int state,
+      long lastHeartbeatMillis
+  ) {
+  }
+
+  /**
+   * Cross-proxy duplicate login kick notice carried in {@code 0x1F} ({@code goldleaf-ADR-036} A.1.4).
+   */
+  public record DuplicateKickNotice(
+      UUID playerId,
+      String winningProxyId,
+      long loginEpochMs
+  ) {
+  }
+
+  /**
+   * Decoded {@code 0x1F} ({@link #FRAME_CLUSTER_MEMBERSHIP_SYNC}) payload
+   * ({@code goldleaf-ADR-036} A.1.4).
+   */
+  public record ClusterMembershipSync(
+      String originProxyId,
+      long membershipEpoch,
+      long frameSeq,
+      int globalPlayerCount,
+      long timestampMillis,
+      List<ShardMemberRecord> activeShards,
+      List<ProxyMemberRecord> activeProxies,
+      List<DuplicateKickNotice> duplicateKicks
+  ) {
+    /**
+     * Copies member lists defensively.
+     */
+    public ClusterMembershipSync {
+      activeShards = activeShards == null ? List.of() : List.copyOf(activeShards);
+      activeProxies = activeProxies == null ? List.of() : List.copyOf(activeProxies);
+      duplicateKicks = duplicateKicks == null ? List.of() : List.copyOf(duplicateKicks);
+    }
+  }
+
+  /**
+   * Encodes an authenticated {@code 0x1F} {@link ClusterMembershipSync} datagram.
+   *
+   * @param sync          membership gossip payload
+   * @param clusterSecret shared secret (empty permitted only for static loopback)
+   * @return serialized {@code LSHD} v1 datagram
+   * @throws IOException if validation or serialization fails
+   */
+  public static byte[] encodeClusterMembershipSync(
+      final ClusterMembershipSync sync,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    Objects.requireNonNull(sync, "sync");
+    validateClusterMembershipSync(sync);
+    final ByteArrayOutputStream bodyBuf = new ByteArrayOutputStream(256);
+    try (DataOutputStream body = new DataOutputStream(bodyBuf)) {
+      body.writeUTF(sync.originProxyId());
+      body.writeLong(sync.membershipEpoch());
+      body.writeLong(sync.frameSeq());
+      body.writeInt(sync.globalPlayerCount());
+      body.writeLong(sync.timestampMillis());
+      body.writeShort(sync.activeShards().size());
+      for (final ShardMemberRecord shard : sync.activeShards()) {
+        body.writeUTF(shard.nodeId());
+        body.writeUTF(shard.localeGroup().toLowerCase(Locale.ROOT));
+        body.writeUTF(shard.mcHost());
+        body.writeShort(shard.mcPort());
+        body.writeUTF(shard.lshdHost());
+        body.writeShort(shard.lshdPort());
+        body.writeInt(shard.capacityWeightMilli());
+        body.writeByte(shard.state() & 0xFF);
+        body.writeLong(shard.lastHeartbeatMillis());
+      }
+      body.writeShort(sync.activeProxies().size());
+      for (final ProxyMemberRecord proxy : sync.activeProxies()) {
+        body.writeUTF(proxy.proxyId());
+        body.writeUTF(proxy.localeGroup().toLowerCase(Locale.ROOT));
+        body.writeUTF(proxy.lshdHost());
+        body.writeShort(proxy.lshdPort());
+        body.writeUTF(proxy.publicHost());
+        body.writeShort(proxy.publicPort());
+        body.writeInt(proxy.activePlayers());
+        body.writeByte(proxy.state() & 0xFF);
+        body.writeLong(proxy.lastHeartbeatMillis());
+      }
+      body.writeShort(sync.duplicateKicks().size());
+      for (final DuplicateKickNotice kick : sync.duplicateKicks()) {
+        body.writeLong(kick.playerId().getMostSignificantBits());
+        body.writeLong(kick.playerId().getLeastSignificantBits());
+        body.writeUTF(kick.winningProxyId());
+        body.writeLong(kick.loginEpochMs());
+      }
+    }
+    return wrapAuthenticatedEnvelope(
+        FRAME_CLUSTER_MEMBERSHIP_SYNC, bodyBuf.toByteArray(), clusterSecret);
+  }
+
+  /**
+   * Decodes and authenticates a {@code 0x1F} {@link ClusterMembershipSync} datagram.
+   *
+   * @param frameBytes    raw UDP datagram bytes
+   * @param clusterSecret shared secret authenticating the frame
+   * @return decoded membership gossip payload
+   * @throws IOException if CRC-32C, HMAC-SHA256, or field bounds fail
+   */
+  public static ClusterMembershipSync decodeClusterMembershipSync(
+      final byte[] frameBytes,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    final byte[] bodyBytes = unwrapAuthenticatedEnvelope(
+        frameBytes, FRAME_CLUSTER_MEMBERSHIP_SYNC, clusterSecret);
+    final ByteArrayInputStream bais = new ByteArrayInputStream(bodyBytes);
+    try (DataInputStream body = new DataInputStream(bais)) {
+      final String originProxyId = body.readUTF();
+      final long membershipEpoch = body.readLong();
+      final long frameSeq = body.readLong();
+      final int globalPlayerCount = body.readInt();
+      final long timestampMillis = body.readLong();
+
+      final int shardCount = body.readUnsignedShort();
+      if (shardCount > MAX_SHARD_MEMBERS) {
+        throw new IOException("0x1F shardCount exceeds max: " + shardCount);
+      }
+      final List<ShardMemberRecord> shards = new ArrayList<>(shardCount);
+      for (int i = 0; i < shardCount; i++) {
+        shards.add(new ShardMemberRecord(
+            body.readUTF(),
+            body.readUTF(),
+            body.readUTF(),
+            body.readUnsignedShort(),
+            body.readUTF(),
+            body.readUnsignedShort(),
+            body.readInt(),
+            body.readUnsignedByte(),
+            body.readLong()
+        ));
+      }
+
+      final int proxyCount = body.readUnsignedShort();
+      if (proxyCount > MAX_PROXY_MEMBERS) {
+        throw new IOException("0x1F proxyCount exceeds max: " + proxyCount);
+      }
+      final List<ProxyMemberRecord> proxies = new ArrayList<>(proxyCount);
+      for (int i = 0; i < proxyCount; i++) {
+        proxies.add(new ProxyMemberRecord(
+            body.readUTF(),
+            body.readUTF(),
+            body.readUTF(),
+            body.readUnsignedShort(),
+            body.readUTF(),
+            body.readUnsignedShort(),
+            body.readInt(),
+            body.readUnsignedByte(),
+            body.readLong()
+        ));
+      }
+
+      final int kickCount = body.readUnsignedShort();
+      if (kickCount > MAX_DUPLICATE_KICKS) {
+        throw new IOException("0x1F kickCount exceeds max: " + kickCount);
+      }
+      final List<DuplicateKickNotice> kicks = new ArrayList<>(kickCount);
+      for (int i = 0; i < kickCount; i++) {
+        kicks.add(new DuplicateKickNotice(
+            new UUID(body.readLong(), body.readLong()),
+            body.readUTF(),
+            body.readLong()
+        ));
+      }
+
+      if (bais.available() != 0) {
+        throw new IOException("Unexpected trailing bytes in 0x1F membership sync: "
+            + bais.available());
+      }
+      final ClusterMembershipSync decoded = new ClusterMembershipSync(
+          originProxyId,
+          membershipEpoch,
+          frameSeq,
+          globalPlayerCount,
+          timestampMillis,
+          shards,
+          proxies,
+          kicks
+      );
+      validateClusterMembershipSync(decoded);
+      return decoded;
+    }
+  }
+
+  private static void validateClusterMembershipSync(final ClusterMembershipSync sync)
+      throws IOException {
+    if (sync.originProxyId() == null || sync.originProxyId().isBlank()
+        || sync.originProxyId().length() > 64) {
+      throw new IOException("Invalid 0x1F originProxyId: " + sync.originProxyId());
+    }
+    if (sync.membershipEpoch() < 1L || sync.frameSeq() <= 0L) {
+      throw new IOException("Invalid 0x1F epoch/seq: epoch=" + sync.membershipEpoch()
+          + ", seq=" + sync.frameSeq());
+    }
+    if (sync.globalPlayerCount() < 0) {
+      throw new IOException("Invalid 0x1F globalPlayerCount: " + sync.globalPlayerCount());
+    }
+    if (sync.activeShards().size() > MAX_SHARD_MEMBERS) {
+      throw new IOException("0x1F shardCount exceeds max: " + sync.activeShards().size());
+    }
+    if (sync.activeProxies().size() > MAX_PROXY_MEMBERS) {
+      throw new IOException("0x1F proxyCount exceeds max: " + sync.activeProxies().size());
+    }
+    if (sync.duplicateKicks().size() > MAX_DUPLICATE_KICKS) {
+      throw new IOException("0x1F kickCount exceeds max: " + sync.duplicateKicks().size());
+    }
+    for (final ShardMemberRecord shard : sync.activeShards()) {
+      if (shard.nodeId() == null || shard.nodeId().isBlank() || shard.nodeId().length() > 64) {
+        throw new IOException("Invalid 0x1F shard nodeId: " + shard.nodeId());
+      }
+      if (shard.localeGroup() == null || shard.localeGroup().isBlank()
+          || shard.localeGroup().length() > 32) {
+        throw new IOException("Invalid 0x1F shard localeGroup: " + shard.localeGroup());
+      }
+      if (shard.mcHost() == null || shard.lshdHost() == null) {
+        throw new IOException("0x1F shard host fields must not be null");
+      }
+      if (shard.mcPort() < 1 || shard.mcPort() > 65_535
+          || shard.lshdPort() < 1 || shard.lshdPort() > 65_535) {
+        throw new IOException("Invalid 0x1F shard port");
+      }
+      if (shard.capacityWeightMilli() < 250 || shard.capacityWeightMilli() > 16_000) {
+        throw new IOException("Invalid 0x1F shard capacityWeightMilli: "
+            + shard.capacityWeightMilli());
+      }
+      if (shard.state() < MEMBER_STATE_ACTIVE || shard.state() > MEMBER_STATE_SUSPECT) {
+        throw new IOException("Invalid 0x1F shard state: " + shard.state());
+      }
+    }
+    for (final ProxyMemberRecord proxy : sync.activeProxies()) {
+      if (proxy.proxyId() == null || proxy.proxyId().isBlank() || proxy.proxyId().length() > 64) {
+        throw new IOException("Invalid 0x1F proxyId: " + proxy.proxyId());
+      }
+      if (proxy.localeGroup() == null || proxy.localeGroup().isBlank()
+          || proxy.localeGroup().length() > 32) {
+        throw new IOException("Invalid 0x1F proxy localeGroup: " + proxy.localeGroup());
+      }
+      if (proxy.lshdHost() == null || proxy.publicHost() == null) {
+        throw new IOException("0x1F proxy host fields must not be null");
+      }
+      if (proxy.lshdPort() < 1 || proxy.lshdPort() > 65_535
+          || proxy.publicPort() < 0 || proxy.publicPort() > 65_535) {
+        throw new IOException("Invalid 0x1F proxy port");
+      }
+      if (proxy.activePlayers() < 0) {
+        throw new IOException("Invalid 0x1F proxy activePlayers: " + proxy.activePlayers());
+      }
+      if (proxy.state() < MEMBER_STATE_ACTIVE || proxy.state() > MEMBER_STATE_SUSPECT) {
+        throw new IOException("Invalid 0x1F proxy state: " + proxy.state());
+      }
+    }
+    for (final DuplicateKickNotice kick : sync.duplicateKicks()) {
+      if (kick.playerId() == null || kick.winningProxyId() == null
+          || kick.winningProxyId().isBlank()) {
+        throw new IOException("Invalid 0x1F duplicate kick notice");
+      }
+    }
+  }
+
+  private static byte[] wrapAuthenticatedEnvelope(
+      final byte frameType,
+      final byte[] bodyBytes,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    if (bodyBytes.length > MAX_UDP_DATAGRAM_BYTES - 30) {
+      throw new IOException("Authenticated LSHD body exceeds UDP datagram limit");
+    }
+    final byte[] header = buildHeaderBytes(frameType);
+    final int crc = computeCrc32c(bodyBytes);
+    final byte[] hmacTag = computeTruncatedHmac(header, bodyBytes, clusterSecret);
+    final ByteArrayOutputStream frameBuf = new ByteArrayOutputStream(30 + bodyBytes.length);
+    try (DataOutputStream out = new DataOutputStream(frameBuf)) {
+      out.write(header);
+      out.writeInt(crc);
+      out.write(hmacTag);
+      out.writeInt(bodyBytes.length);
+      out.write(bodyBytes);
+    }
+    return frameBuf.toByteArray();
+  }
+
+  private static byte[] unwrapAuthenticatedEnvelope(
+      final byte[] frameBytes,
+      final byte expectedType,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    final ByteArrayInputStream bais = openValidatedBody(frameBytes, expectedType);
+    try (DataInputStream in = new DataInputStream(bais)) {
+      final int expectedCrc = in.readInt();
+      final byte[] receivedTag = in.readNBytes(AUTH_HMAC_TAG_BYTES);
+      if (receivedTag.length != AUTH_HMAC_TAG_BYTES) {
+        throw new IOException("Truncated LSHD A.1.1 HMAC tag");
+      }
+      final int bodyLen = in.readInt();
+      if (bodyLen <= 0 || bodyLen > MAX_UDP_DATAGRAM_BYTES - 30) {
+        throw new IOException("Invalid LSHD A.1.1 body length: " + bodyLen);
+      }
+      final byte[] bodyBytes = in.readNBytes(bodyLen);
+      if (bodyBytes.length != bodyLen) {
+        throw new IOException("Truncated LSHD A.1.1 body");
+      }
+      if (bais.available() != 0) {
+        throw new IOException("Unexpected trailing bytes after LSHD A.1.1 body: " + bais.available());
+      }
+      final int actualCrc = computeCrc32c(bodyBytes);
+      if (actualCrc != expectedCrc) {
+        throw new IOException("CRC-32C mismatch on LSHD frame 0x"
+            + Integer.toHexString(expectedType & 0xFF));
+      }
+      final byte[] header = buildHeaderBytes(expectedType);
+      final byte[] expectedTag = computeTruncatedHmac(header, bodyBytes, clusterSecret);
+      if (!MessageDigest.isEqual(expectedTag, receivedTag)) {
+        throw new IOException("HMAC-SHA256 authentication failed on LSHD frame 0x"
+            + Integer.toHexString(expectedType & 0xFF));
+      }
+      return bodyBytes;
+    }
+  }
+
+  private static int computeCrc32c(final byte[] bytes) {
+    final CRC32C crc = new CRC32C();
+    crc.update(bytes, 0, bytes.length);
+    return (int) crc.getValue();
+  }
+
+  private static byte[] buildHeaderBytes(final byte frameType) {
+    final byte[] header = new byte[6];
+    header[0] = (byte) ((PEER_FRAME_MAGIC >>> 24) & 0xFF);
+    header[1] = (byte) ((PEER_FRAME_MAGIC >>> 16) & 0xFF);
+    header[2] = (byte) ((PEER_FRAME_MAGIC >>> 8) & 0xFF);
+    header[3] = (byte) (PEER_FRAME_MAGIC & 0xFF);
+    header[4] = PEER_FRAME_VERSION;
+    header[5] = frameType;
+    return header;
+  }
+
+  private static byte[] computeTruncatedHmac(
+      final byte[] header,
+      final byte[] bodyBytes,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    if (clusterSecret == null || clusterSecret.isEmpty()) {
+      return new byte[AUTH_HMAC_TAG_BYTES];
+    }
+    try {
+      final Mac mac = Mac.getInstance("HmacSHA256");
+      mac.init(new SecretKeySpec(clusterSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+      mac.update(header);
+      mac.update(bodyBytes);
+      return Arrays.copyOf(mac.doFinal(), AUTH_HMAC_TAG_BYTES);
+    } catch (final GeneralSecurityException ex) {
+      throw new IOException("Failed to compute LSHD HMAC-SHA256 tag", ex);
     }
   }
 

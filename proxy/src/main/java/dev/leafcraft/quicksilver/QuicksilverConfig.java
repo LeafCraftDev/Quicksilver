@@ -23,14 +23,17 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
 /**
  * Fail-closed configuration for Quicksilver's built-in GoldLeaf sharding router
- * ({@code quicksilver.toml}, {@code quicksilver-ADR-001}, {@code S-004}).
+ * ({@code quicksilver.toml}, {@code quicksilver-ADR-001}, {@code goldleaf-ADR-036}, {@code S-004}).
  *
  * <p>Defaults to {@code enabled = false} so Quicksilver behaves identically to stock Velocity
  * unless an operator explicitly enables GoldLeaf sharding.</p>
@@ -44,7 +47,17 @@ public record QuicksilverConfig(
     boolean fallbackToStandardOnMismatch,
     String defaultShard,
     Map<String, String> shardToServer,
-    boolean chunkFanoutDedupEnabled
+    boolean chunkFanoutDedupEnabled,
+    String clusterSecret,
+    long clockSkewMaxMs,
+    String proxyId,
+    String localeGroup,
+    String publicAddress,
+    List<String> peerProxies,
+    int softPlayerCap,
+    double msptSoftCeiling,
+    long membershipGossipIntervalMs,
+    long shardEvictTimeoutMs
 ) {
 
   public static final String DEFAULT_FILE_NAME = "quicksilver.toml";
@@ -52,6 +65,13 @@ public record QuicksilverConfig(
   public static final int DEFAULT_BIND_PORT = 25585;
   public static final long DEFAULT_HANDOFF_COOLDOWN_MS = 1_500L;
   public static final long DEFAULT_GATE_TIMEOUT_MS = 4_000L;
+  public static final long DEFAULT_CLOCK_SKEW_MAX_MS = 30_000L;
+  public static final String DEFAULT_PROXY_ID = "quicksilver-proxy-0";
+  public static final String DEFAULT_LOCALE_GROUP = "global";
+  public static final int DEFAULT_SOFT_PLAYER_CAP = 100;
+  public static final double DEFAULT_MSPT_SOFT_CEILING = 40.0D;
+  public static final long DEFAULT_MEMBERSHIP_GOSSIP_INTERVAL_MS = 2_000L;
+  public static final long DEFAULT_SHARD_EVICT_TIMEOUT_MS = 10_000L;
 
   /**
    * Canonical constructor enforcing fail-closed invariants ({@code S-004}).
@@ -83,6 +103,120 @@ public record QuicksilverConfig(
       }
     }
     shardToServer = Collections.unmodifiableMap(normalized);
+    clusterSecret = clusterSecret == null ? "" : clusterSecret;
+    if (clockSkewMaxMs <= 0L) {
+      throw new IllegalArgumentException(
+          "quicksilver.clock-skew-max-ms must be > 0: " + clockSkewMaxMs);
+    }
+    if (proxyId == null || proxyId.isBlank() || "auto".equalsIgnoreCase(proxyId.trim())) {
+      proxyId = DEFAULT_PROXY_ID;
+    } else {
+      proxyId = proxyId.trim();
+    }
+    if (localeGroup == null || localeGroup.isBlank()) {
+      localeGroup = DEFAULT_LOCALE_GROUP;
+    } else {
+      localeGroup = localeGroup.trim().toLowerCase(Locale.ROOT);
+    }
+    publicAddress = publicAddress == null ? "" : publicAddress.trim();
+    final List<String> normalizedPeers = new ArrayList<>();
+    if (peerProxies != null) {
+      for (final String peer : peerProxies) {
+        if (peer != null && !peer.isBlank()) {
+          normalizedPeers.add(peer.trim());
+        }
+      }
+    }
+    peerProxies = List.copyOf(normalizedPeers);
+    if (!peerProxies.isEmpty() && clusterSecret.isBlank()) {
+      throw new IllegalArgumentException(
+          "quicksilver.cluster-secret must not be blank when quicksilver.peer-proxies is non-empty");
+    }
+    if (softPlayerCap <= 0) {
+      throw new IllegalArgumentException(
+          "quicksilver.soft-player-cap must be > 0: " + softPlayerCap);
+    }
+    if (!Double.isFinite(msptSoftCeiling) || msptSoftCeiling <= 0.0D) {
+      throw new IllegalArgumentException(
+          "quicksilver.mspt-soft-ceiling must be finite and > 0: " + msptSoftCeiling);
+    }
+    if (membershipGossipIntervalMs <= 0L) {
+      throw new IllegalArgumentException(
+          "quicksilver.membership-gossip-interval-ms must be > 0: " + membershipGossipIntervalMs);
+    }
+    if (shardEvictTimeoutMs <= membershipGossipIntervalMs) {
+      throw new IllegalArgumentException(
+          "quicksilver.shard-evict-timeout-ms (" + shardEvictTimeoutMs
+              + ") must be > membership-gossip-interval-ms (" + membershipGossipIntervalMs + ")");
+    }
+  }
+
+  /**
+   * Backward-compatible constructor defaulting multi-proxy and geo-locale fields.
+   */
+  public QuicksilverConfig(
+      final boolean enabled,
+      final String bindHost,
+      final int bindPort,
+      final long handoffCooldownMs,
+      final long gateTimeoutMs,
+      final boolean fallbackToStandardOnMismatch,
+      final String defaultShard,
+      final Map<String, String> shardToServer,
+      final boolean chunkFanoutDedupEnabled,
+      final String clusterSecret,
+      final long clockSkewMaxMs
+  ) {
+    this(
+        enabled,
+        bindHost,
+        bindPort,
+        handoffCooldownMs,
+        gateTimeoutMs,
+        fallbackToStandardOnMismatch,
+        defaultShard,
+        shardToServer,
+        chunkFanoutDedupEnabled,
+        clusterSecret,
+        clockSkewMaxMs,
+        DEFAULT_PROXY_ID,
+        DEFAULT_LOCALE_GROUP,
+        "",
+        List.of(),
+        DEFAULT_SOFT_PLAYER_CAP,
+        DEFAULT_MSPT_SOFT_CEILING,
+        DEFAULT_MEMBERSHIP_GOSSIP_INTERVAL_MS,
+        DEFAULT_SHARD_EVICT_TIMEOUT_MS
+    );
+  }
+
+  /**
+   * Backward-compatible constructor defaulting {@code clusterSecret} and {@code clockSkewMaxMs}.
+   */
+  public QuicksilverConfig(
+      final boolean enabled,
+      final String bindHost,
+      final int bindPort,
+      final long handoffCooldownMs,
+      final long gateTimeoutMs,
+      final boolean fallbackToStandardOnMismatch,
+      final String defaultShard,
+      final Map<String, String> shardToServer,
+      final boolean chunkFanoutDedupEnabled
+  ) {
+    this(
+        enabled,
+        bindHost,
+        bindPort,
+        handoffCooldownMs,
+        gateTimeoutMs,
+        fallbackToStandardOnMismatch,
+        defaultShard,
+        shardToServer,
+        chunkFanoutDedupEnabled,
+        "",
+        DEFAULT_CLOCK_SKEW_MAX_MS
+    );
   }
 
   /**
@@ -107,7 +241,9 @@ public record QuicksilverConfig(
         fallbackToStandardOnMismatch,
         defaultShard,
         shardToServer,
-        false
+        false,
+        "",
+        DEFAULT_CLOCK_SKEW_MAX_MS
     );
   }
 
@@ -170,6 +306,29 @@ public record QuicksilverConfig(
       final String defaultShard = fileConfig.getOrElse("default-shard", "");
       final boolean chunkFanoutDedupEnabled =
           fileConfig.getOrElse("chunk-fanout-dedup-enabled", false);
+      final String clusterSecret = fileConfig.getOrElse("cluster-secret", "");
+      final Number clockSkewNum =
+          fileConfig.getOrElse("clock-skew-max-ms", DEFAULT_CLOCK_SKEW_MAX_MS);
+      final String proxyId = fileConfig.getOrElse("proxy-id", DEFAULT_PROXY_ID);
+      final String localeGroup = fileConfig.getOrElse("locale-group", DEFAULT_LOCALE_GROUP);
+      final String publicAddress = fileConfig.getOrElse("public-address", "");
+      final List<String> peerProxies = new ArrayList<>();
+      final Object rawPeerProxies = fileConfig.get("peer-proxies");
+      if (rawPeerProxies instanceof List<?> list) {
+        for (final Object item : list) {
+          if (item != null) {
+            peerProxies.add(String.valueOf(item));
+          }
+        }
+      }
+      final Number softPlayerCapNum =
+          fileConfig.getOrElse("soft-player-cap", DEFAULT_SOFT_PLAYER_CAP);
+      final Number msptSoftCeilingNum =
+          fileConfig.getOrElse("mspt-soft-ceiling", DEFAULT_MSPT_SOFT_CEILING);
+      final Number gossipIntervalNum = fileConfig.getOrElse(
+          "membership-gossip-interval-ms", DEFAULT_MEMBERSHIP_GOSSIP_INTERVAL_MS);
+      final Number evictTimeoutNum =
+          fileConfig.getOrElse("shard-evict-timeout-ms", DEFAULT_SHARD_EVICT_TIMEOUT_MS);
 
       final Map<String, String> mapping = new LinkedHashMap<>();
       final Object rawMap = fileConfig.get("shard-to-server");
@@ -188,23 +347,43 @@ public record QuicksilverConfig(
           fallback,
           defaultShard,
           mapping,
-          chunkFanoutDedupEnabled
+          chunkFanoutDedupEnabled,
+          clusterSecret,
+          clockSkewNum.longValue(),
+          proxyId,
+          localeGroup,
+          publicAddress,
+          peerProxies,
+          softPlayerCapNum.intValue(),
+          msptSoftCeilingNum.doubleValue(),
+          gossipIntervalNum.longValue(),
+          evictTimeoutNum.longValue()
       );
     }
   }
 
   private static String defaultTomlContent() {
     return """
-        # Quicksilver native GoldLeaf sharding router configuration (quicksilver-ADR-001).
+        # Quicksilver native GoldLeaf sharding router configuration (quicksilver-ADR-001, goldleaf-ADR-036).
         # Keep enabled = false for stock Velocity behavior.
         enabled = false
+        proxy-id = "auto"
+        locale-group = "global"
         bind-host = "0.0.0.0"
         bind-port = 25585
+        public-address = ""
         handoff-cooldown-ms = 1500
         gate-timeout-ms = 4000
         fallback-to-standard-on-mismatch = true
         default-shard = ""
         chunk-fanout-dedup-enabled = false
+        cluster-secret = ""
+        peer-proxies = []
+        soft-player-cap = 100
+        mspt-soft-ceiling = 40.0
+        clock-skew-max-ms = 30000
+        membership-gossip-interval-ms = 2000
+        shard-evict-timeout-ms = 10000
 
         # Optional explicit GoldLeaf shardId -> Velocity registered server name mapping.
         # Unmapped shard IDs resolve directly to a Velocity server with the same name.

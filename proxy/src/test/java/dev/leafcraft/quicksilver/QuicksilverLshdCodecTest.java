@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.List;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
 
@@ -65,5 +66,62 @@ class QuicksilverLshdCodecTest {
 
     final byte[] trailing = Arrays.copyOf(leaseBytes, leaseBytes.length + 1);
     assertThrows(IOException.class, () -> QuicksilverLshdCodec.decodeLeaseSync(trailing));
+  }
+
+  @Test
+  void shardHeartbeatLoadRoundTripAndHmacFailClosed() throws IOException {
+    final QuicksilverLshdCodec.ShardHeartbeatLoad hb = new QuicksilverLshdCodec.ShardHeartbeatLoad(
+        "shard-a", "na-east", "10.0.0.2", 25565, "10.0.0.2", 25590,
+        2L, 11L, 14_000, 21_000, 30, 4, 32_768L, 1_000, 100, 40_000,
+        QuicksilverLshdCodec.NODE_FLAG_DRAINING, 200_000L);
+    final byte[] encoded = QuicksilverLshdCodec.encodeShardHeartbeatLoad(hb, "qs-secret");
+
+    assertEquals(QuicksilverLshdCodec.FRAME_SHARD_HEARTBEAT_LOAD,
+        QuicksilverLshdCodec.peekFrameType(encoded));
+    final QuicksilverLshdCodec.ShardHeartbeatLoad decoded =
+        QuicksilverLshdCodec.decodeShardHeartbeatLoad(encoded, "qs-secret");
+    assertEquals(hb, decoded);
+
+    assertThrows(IOException.class,
+        () -> QuicksilverLshdCodec.decodeShardHeartbeatLoad(encoded, "wrong-secret"));
+
+    final byte[] tampered = encoded.clone();
+    tampered[tampered.length - 1] ^= 0x33;
+    assertThrows(IOException.class,
+        () -> QuicksilverLshdCodec.decodeShardHeartbeatLoad(tampered, "qs-secret"));
+  }
+
+  @Test
+  void clusterMembershipSyncRoundTripAndHmacFailClosed() throws IOException {
+    final UUID dupPlayer = UUID.randomUUID();
+    final QuicksilverLshdCodec.ClusterMembershipSync sync =
+        new QuicksilverLshdCodec.ClusterMembershipSync(
+            "proxy-eu-1",
+            4L,
+            9L,
+            42,
+            300_000L,
+            List.of(new QuicksilverLshdCodec.ShardMemberRecord(
+                "shard-eu-1", "eu-central", "10.0.1.5", 25565, "10.0.1.5", 25590,
+                1_500, QuicksilverLshdCodec.MEMBER_STATE_ACTIVE, 299_500L)),
+            List.of(new QuicksilverLshdCodec.ProxyMemberRecord(
+                "proxy-eu-1", "eu-central", "10.0.1.1", 25585, "eu.example.com", 25565,
+                42, QuicksilverLshdCodec.MEMBER_STATE_ACTIVE, 300_000L)),
+            List.of(new QuicksilverLshdCodec.DuplicateKickNotice(
+                dupPlayer, "proxy-eu-1", 299_900L))
+        );
+    final byte[] encoded = QuicksilverLshdCodec.encodeClusterMembershipSync(sync, "mesh-secret");
+
+    assertEquals(QuicksilverLshdCodec.FRAME_CLUSTER_MEMBERSHIP_SYNC,
+        QuicksilverLshdCodec.peekFrameType(encoded));
+    assertEquals(sync, QuicksilverLshdCodec.decodeClusterMembershipSync(encoded, "mesh-secret"));
+
+    assertThrows(IOException.class,
+        () -> QuicksilverLshdCodec.decodeClusterMembershipSync(encoded, "wrong-secret"));
+
+    final byte[] tampered = encoded.clone();
+    tampered[tampered.length - 2] ^= 0x55;
+    assertThrows(IOException.class,
+        () -> QuicksilverLshdCodec.decodeClusterMembershipSync(tampered, "mesh-secret"));
   }
 }

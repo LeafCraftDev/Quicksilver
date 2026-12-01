@@ -26,10 +26,12 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
 import java.nio.channels.DatagramChannel;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -154,6 +156,198 @@ class QuicksilverShardRouterTest {
       assertEquals("goldleaf-2", receivedTarget.get());
       assertEquals(Optional.of("goldleaf-2"),
           router.resolveServerForSection("minecraft:overworld", 9, -4));
+    }
+  }
+
+  @Test
+  void avoidsDrainingShardForNewLoginsAndRejectsHandoffsToDrainingTarget() {
+    final AtomicLong clock = new AtomicLong(100_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "shard-a",
+        Map.of("shard-a", "backend-a", "shard-b", "backend-b", "shard-c", "backend-c"),
+        false, "qs-secret", 5_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      router.onLeaseSync(
+          new QuicksilverLshdCodec.LeaseSync("minecraft:overworld", 1, 1, "shard-a", 1L, 0L));
+
+      // Healthy shard-b (low load) and shard-c (higher load).
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-b", "global", "127.0.0.1", 25566, "127.0.0.1", 25591,
+          0L, 1L, 8_000, 10_000, 5, 1, 10_000L, 1_000, 100, 40_000, 0, 100_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-c", "global", "127.0.0.1", 25567, "127.0.0.1", 25592,
+          0L, 1L, 25_000, 30_000, 40, 3, 10_000L, 1_000, 100, 40_000, 0, 100_000L)));
+
+      // Replay and clock skew rejected fail-closed.
+      assertFalse(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-b", "global", "127.0.0.1", 25566, "127.0.0.1", 25591,
+          0L, 1L, 8_000, 10_000, 5, 1, 10_000L, 1_000, 100, 40_000, 0, 100_000L)));
+      assertFalse(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-b", "global", "127.0.0.1", 25566, "127.0.0.1", 25591,
+          0L, 2L, 8_000, 10_000, 5, 1, 10_000L, 1_000, 100, 40_000, 0, 120_000L)));
+
+      // Mark shard-a as DRAINING -> new logins divert to lowest-load healthy shard-b.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-a", "global", "127.0.0.1", 25565, "127.0.0.1", 25590,
+          0L, 1L, 10_000, 12_000, 10, 2, 10_000L, 1_000, 100, 40_000,
+          QuicksilverLshdCodec.NODE_FLAG_DRAINING, 100_000L)));
+      assertTrue(router.isShardDraining("shard-a"));
+      assertEquals(Optional.of("backend-b"),
+          router.resolveServerForSection("minecraft:overworld", 1, 1));
+      assertEquals(Optional.of("backend-b"),
+          router.resolveServerForSection("minecraft:overworld", 99, 99));
+
+      // Handoffs targeting draining shard-a are rejected fail-closed; handoffs to shard-b succeed.
+      final UUID playerId = UUID.randomUUID();
+      assertFalse(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", playerId, "shard-c", "shard-a", 16, 16)));
+      assertTrue(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", playerId, "shard-a", "shard-b", 16, 16)));
+    }
+  }
+
+  @Test
+  void zeroTouchJoinAndEqualEpochLwwMembershipMerge() {
+    final AtomicLong clock = new AtomicLong(500_000L);
+    final Map<String, InetSocketAddress> registered = new ConcurrentHashMap<>();
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-b", "eu-central", "",
+        List.of(), 100, 40.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config,
+        (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true),
+        registered::put,
+        clock::get
+    )) {
+      // Zero-touch 0x1D heartbeat dynamically registers shard-1 and bumps membershipEpoch.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-1", "eu-central", "10.0.0.11", 25565, "10.0.0.11", 25590,
+          0L, 1L, 10_000, 12_000, 5, 1, 10_000L, 1_000, 100, 40_000, 0, 500_000L)));
+      assertEquals(new InetSocketAddress("10.0.0.11", 25565), registered.get("shard-1"));
+      final long epochAfterJoin = router.getMembershipEpoch();
+      assertEquals(2L, epochAfterJoin);
+
+      // Equal-epoch 0x1F from proxy-a marks shard-1 DRAINING at same timestamp -> stateOrdinal
+      // (DRAINING=1 > ACTIVE=0) wins and triggers convergence epoch bump (+1).
+      final QuicksilverLshdCodec.ClusterMembershipSync equalEpochSync =
+          new QuicksilverLshdCodec.ClusterMembershipSync(
+              "proxy-a",
+              epochAfterJoin,
+              1L,
+              5,
+              500_000L,
+              List.of(
+                  new QuicksilverLshdCodec.ShardMemberRecord(
+                      "shard-1", "eu-central", "10.0.0.11", 25565, "10.0.0.11", 25590,
+                      1_000, QuicksilverLshdCodec.MEMBER_STATE_DRAINING, 500_000L),
+                  new QuicksilverLshdCodec.ShardMemberRecord(
+                      "shard-2", "na-east", "10.0.0.12", 25565, "10.0.0.12", 25590,
+                      1_000, QuicksilverLshdCodec.MEMBER_STATE_ACTIVE, 500_000L)
+              ),
+              List.of(new QuicksilverLshdCodec.ProxyMemberRecord(
+                  "proxy-a", "na-east", "10.0.0.1", 25585, "", 0, 5,
+                  QuicksilverLshdCodec.MEMBER_STATE_ACTIVE, 500_000L)),
+              List.of()
+          );
+      assertTrue(router.onClusterMembershipSync(equalEpochSync));
+      assertEquals(epochAfterJoin + 1L, router.getMembershipEpoch());
+      assertEquals(QuicksilverLshdCodec.MEMBER_STATE_DRAINING,
+          router.getShardMembers().get("shard-1").state());
+      assertEquals(new InetSocketAddress("10.0.0.12", 25565), registered.get("shard-2"));
+      assertTrue(router.getProxyMembers().containsKey("proxy-a"));
+
+      // Stale membershipEpoch is rejected fail-closed (S-004).
+      final QuicksilverLshdCodec.ClusterMembershipSync staleSync =
+          new QuicksilverLshdCodec.ClusterMembershipSync(
+              "proxy-a", 1L, 2L, 5, 500_000L, List.of(), List.of(), List.of());
+      assertFalse(router.onClusterMembershipSync(staleSync));
+
+      // Silent shard transitions to SUSPECT after shardEvictTimeoutMs.
+      clock.addAndGet(11_000L);
+      assertEquals(2, router.sweepSuspectShards());
+      assertTrue(router.isShardSuspect("shard-1"));
+      assertTrue(router.isShardSuspect("shard-2"));
+    }
+  }
+
+  @Test
+  void twoRegimeGeoLocaleRoutingAndSpillover() {
+    final AtomicLong clock = new AtomicLong(600_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-eu", "eu-central", "",
+        List.of(), 50, 35.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      // na-1 has lower load than eu-1, but both are unsaturated.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-na-1", "na-east", "10.0.0.21", 25565, "10.0.0.21", 25590,
+          0L, 1L, 5_000, 7_000, 2, 1, 10_000L, 1_000, 50, 35_000, 0, 600_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-eu-1", "eu-central", "10.0.0.22", 25565, "10.0.0.22", 25590,
+          0L, 1L, 15_000, 18_000, 10, 1, 10_000L, 1_000, 50, 35_000, 0, 600_000L)));
+
+      // Unleased section for eu-central proxy prefers unsaturated same-locale shard-eu-1.
+      assertEquals(Optional.of("shard-eu-1"),
+          router.resolveServerForSection("minecraft:overworld", 5, 5));
+
+      // Co-location regime: existing lease on unsaturated shard-na-1 keeps players co-located.
+      router.onLeaseSync(new QuicksilverLshdCodec.LeaseSync(
+          "minecraft:overworld", 2, 2, "shard-na-1", 1L, 0L));
+      assertEquals(Optional.of("shard-na-1"),
+          router.resolveServerForSection("minecraft:overworld", 2, 2));
+
+      // Saturate shard-eu-1 -> unleased eu-central request spills over to global unsaturated na-1.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-eu-1", "eu-central", "10.0.0.22", 25565, "10.0.0.22", 25590,
+          0L, 2L, 38_000, 42_000, 55, 1, 10_000L, 1_000, 50, 35_000, 0, 600_000L)));
+      assertEquals(Optional.of("shard-na-1"),
+          router.resolveServerForSection("minecraft:overworld", 9, 9));
+    }
+  }
+
+  @Test
+  void backendDisconnectEvacuatesLeasesWithBumpedEpoch() {
+    final AtomicLong clock = new AtomicLong(700_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-eu", "eu-central", "",
+        List.of(), 100, 40.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-a", "eu-central", "10.0.0.31", 25565, "10.0.0.31", 25590,
+          0L, 1L, 10_000, 12_000, 10, 2, 10_000L, 1_000, 100, 40_000, 0, 700_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-b", "eu-central", "10.0.0.32", 25565, "10.0.0.32", 25590,
+          0L, 1L, 12_000, 15_000, 8, 1, 10_000L, 1_000, 100, 40_000, 0, 700_000L)));
+
+      router.onLeaseSync(new QuicksilverLshdCodec.LeaseSync(
+          "minecraft:overworld", 0, 0, "shard-a", 3L, 0L));
+      router.onLeaseSync(new QuicksilverLshdCodec.LeaseSync(
+          "minecraft:overworld", 1, 0, "shard-a", 5L, 0L));
+
+      final QuicksilverShardRouter.FailoverEvacuationResult result =
+          router.onBackendDisconnected("shard-a");
+      assertEquals("shard-b", result.targetShardId());
+      assertEquals("shard-b", result.targetServerName());
+      assertEquals(2, result.evacuatedLeaseCount());
+      assertTrue(router.isShardSuspect("shard-a"));
+
+      // Evacuated sections now resolve to shard-b and reject stale pre-evacuation epoch 3.
+      assertEquals(Optional.of("shard-b"),
+          router.resolveServerForSection("minecraft:overworld", 0, 0));
+      assertFalse(router.onLeaseSync(new QuicksilverLshdCodec.LeaseSync(
+          "minecraft:overworld", 0, 0, "shard-a", 3L, 0L)));
+      // Handoffs targeting suspect shard-a are rejected fail-closed.
+      assertFalse(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", UUID.randomUUID(), "shard-b", "shard-a", 0, 0)));
     }
   }
 }

@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * Dedicated off-event-loop UDP {@link DatagramChannel} listener for GoldLeaf {@code LSHD} v1
@@ -42,6 +43,9 @@ public final class QuicksilverLshdListener implements AutoCloseable {
   private final InetSocketAddress boundAddress;
   private final Consumer<QuicksilverLshdCodec.LeaseSync> leaseHandler;
   private final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler;
+  private final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler;
+  private final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler;
+  private final String clusterSecret;
   private final AtomicBoolean closed = new AtomicBoolean(false);
   private final Thread ioThread;
 
@@ -49,12 +53,18 @@ public final class QuicksilverLshdListener implements AutoCloseable {
       final DatagramChannel channel,
       final InetSocketAddress boundAddress,
       final Consumer<QuicksilverLshdCodec.LeaseSync> leaseHandler,
-      final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler
+      final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler,
+      final String clusterSecret
   ) {
     this.channel = channel;
     this.boundAddress = boundAddress;
     this.leaseHandler = Objects.requireNonNull(leaseHandler, "leaseHandler");
     this.handoffHandler = Objects.requireNonNull(handoffHandler, "handoffHandler");
+    this.heartbeatHandler = heartbeatHandler;
+    this.membershipHandler = membershipHandler;
+    this.clusterSecret = clusterSecret == null ? "" : clusterSecret;
     this.ioThread = new Thread(this::receiveLoop, "quicksilver-lshd-io");
     this.ioThread.setDaemon(true);
     this.ioThread.start();
@@ -77,12 +87,66 @@ public final class QuicksilverLshdListener implements AutoCloseable {
       final Consumer<QuicksilverLshdCodec.LeaseSync> leaseHandler,
       final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler
   ) throws IOException {
+    return bind(bindHost, bindPort, leaseHandler, handoffHandler, null, "");
+  }
+
+  /**
+   * Opens and binds a UDP {@link DatagramChannel} on {@code (bindHost, bindPort)} with optional
+   * authenticated {@code 0x1D} shard heartbeat dispatch ({@code goldleaf-ADR-036}).
+   *
+   * @param bindHost         bind host address
+   * @param bindPort         bind UDP port ({@code 0} for ephemeral port)
+   * @param leaseHandler     callback for decoded {@code 0x13} lease frames
+   * @param handoffHandler   callback for decoded {@code 0x14} player handoff frames
+   * @param heartbeatHandler optional callback for authenticated {@code 0x1D} heartbeat frames
+   * @param clusterSecret    shared secret authenticating {@code 0x1D} frames
+   * @return started listener
+   * @throws IOException if binding fails
+   */
+  public static QuicksilverLshdListener bind(
+      final String bindHost,
+      final int bindPort,
+      final Consumer<QuicksilverLshdCodec.LeaseSync> leaseHandler,
+      final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler,
+      final String clusterSecret
+  ) throws IOException {
+    return bind(bindHost, bindPort, leaseHandler, handoffHandler, heartbeatHandler, null,
+        clusterSecret);
+  }
+
+  /**
+   * Opens and binds a UDP {@link DatagramChannel} on {@code (bindHost, bindPort)} with optional
+   * authenticated {@code 0x1D} shard heartbeat and {@code 0x1F} cluster membership gossip
+   * dispatch ({@code goldleaf-ADR-036}).
+   *
+   * @param bindHost          bind host address
+   * @param bindPort          bind UDP port ({@code 0} for ephemeral port)
+   * @param leaseHandler      callback for decoded {@code 0x13} lease frames
+   * @param handoffHandler    callback for decoded {@code 0x14} player handoff frames
+   * @param heartbeatHandler  optional callback for authenticated {@code 0x1D} heartbeat frames
+   * @param membershipHandler optional callback for authenticated {@code 0x1F} membership frames
+   * @param clusterSecret     shared secret authenticating {@code 0x1D}/{@code 0x1F} frames
+   * @return started listener
+   * @throws IOException if binding fails
+   */
+  public static QuicksilverLshdListener bind(
+      final String bindHost,
+      final int bindPort,
+      final Consumer<QuicksilverLshdCodec.LeaseSync> leaseHandler,
+      final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler,
+      final String clusterSecret
+  ) throws IOException {
     final DatagramChannel channel = DatagramChannel.open();
     try {
       channel.configureBlocking(true);
       channel.bind(new InetSocketAddress(bindHost, bindPort));
       final InetSocketAddress local = (InetSocketAddress) channel.getLocalAddress();
-      return new QuicksilverLshdListener(channel, local, leaseHandler, handoffHandler);
+      return new QuicksilverLshdListener(
+          channel, local, leaseHandler, handoffHandler, heartbeatHandler, membershipHandler,
+          clusterSecret);
     } catch (final IOException ex) {
       try {
         channel.close();
@@ -90,6 +154,32 @@ public final class QuicksilverLshdListener implements AutoCloseable {
         ex.addSuppressed(suppressed);
       }
       throw ex;
+    }
+  }
+
+  /**
+   * Sends a raw {@code LSHD} UDP datagram to {@code target} without blocking event loops
+   * ({@code S-004}, {@code S-005}).
+   *
+   * @param target  destination UDP socket address
+   * @param payload serialized {@code LSHD} datagram
+   * @return {@code true} if sent, {@code false} if closed or I/O failed
+   */
+  public boolean sendFrame(final InetSocketAddress target, final byte[] payload) {
+    Objects.requireNonNull(target, "target");
+    Objects.requireNonNull(payload, "payload");
+    if (this.closed.get() || !this.channel.isOpen()) {
+      return false;
+    }
+    try {
+      this.channel.send(ByteBuffer.wrap(payload), target);
+      return true;
+    } catch (final IOException ex) {
+      if (!this.closed.get()) {
+        LOGGER.warn("[Quicksilver S-004] Failed to send LSHD datagram to {}: {}",
+            target, ex.getMessage());
+      }
+      return false;
     }
   }
 
@@ -135,6 +225,18 @@ public final class QuicksilverLshdListener implements AutoCloseable {
             this.leaseHandler.accept(QuicksilverLshdCodec.decodeLeaseSync(payload));
         case QuicksilverLshdCodec.FRAME_PLAYER_HANDOFF ->
             this.handoffHandler.accept(QuicksilverLshdCodec.decodePlayerHandoff(payload));
+        case QuicksilverLshdCodec.FRAME_SHARD_HEARTBEAT_LOAD -> {
+          if (this.heartbeatHandler != null) {
+            this.heartbeatHandler.accept(
+                QuicksilverLshdCodec.decodeShardHeartbeatLoad(payload, this.clusterSecret));
+          }
+        }
+        case QuicksilverLshdCodec.FRAME_CLUSTER_MEMBERSHIP_SYNC -> {
+          if (this.membershipHandler != null) {
+            this.membershipHandler.accept(
+                QuicksilverLshdCodec.decodeClusterMembershipSync(payload, this.clusterSecret));
+          }
+        }
         default -> LOGGER.debug("[Quicksilver] Ignoring non-proxy LSHD frame 0x{} from {}",
             Integer.toHexString(frameType & 0xFF), remote);
       }

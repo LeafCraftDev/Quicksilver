@@ -175,6 +175,7 @@ public class ClientConfigSessionHandler implements MinecraftSessionHandler {
 
   @Override
   public boolean handle(KnownPacksPacket packet) {
+    player.setKnownPacksPacket(packet);
     callConfigurationEvent().thenRun(() -> {
       VelocityServerConnection targetServer =
           player.getConnectionInFlightOrConnectedServer();

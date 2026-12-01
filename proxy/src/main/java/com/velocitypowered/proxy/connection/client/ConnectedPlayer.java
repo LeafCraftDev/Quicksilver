@@ -69,6 +69,7 @@ import com.velocitypowered.proxy.connection.player.resourcepack.handler.Resource
 import com.velocitypowered.proxy.connection.util.ConnectionMessages;
 import com.velocitypowered.proxy.connection.util.ConnectionRequestResults.Impl;
 import com.velocitypowered.proxy.connection.util.VelocityInboundConnection;
+import com.velocitypowered.proxy.network.Connections;
 import com.velocitypowered.proxy.protocol.StateRegistry;
 import com.velocitypowered.proxy.protocol.netty.MinecraftEncoder;
 import com.velocitypowered.proxy.protocol.packet.BundleDelimiterPacket;
@@ -90,6 +91,7 @@ import com.velocitypowered.proxy.protocol.packet.chat.builder.ChatBuilderFactory
 import com.velocitypowered.proxy.protocol.packet.chat.builder.ChatBuilderV2;
 import com.velocitypowered.proxy.protocol.packet.chat.legacy.LegacyChatPacket;
 import com.velocitypowered.proxy.protocol.packet.config.ClientboundServerLinksPacket;
+import com.velocitypowered.proxy.protocol.packet.config.KnownPacksPacket;
 import com.velocitypowered.proxy.protocol.packet.config.StartUpdatePacket;
 import com.velocitypowered.proxy.protocol.packet.title.GenericTitlePacket;
 import com.velocitypowered.proxy.protocol.util.ByteBufDataOutput;
@@ -198,6 +200,8 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
   private @Nullable Locale effectiveLocale;
   private final @Nullable IdentifiedKey playerKey;
   private @Nullable ClientSettingsPacket clientSettingsPacket;
+  private @Nullable KnownPacksPacket knownPacksPacket;
+  private @Nullable SeamlessTransferGateHandler seamlessTransferGate;
   private volatile ChatQueue chatQueue;
   private final ChatBuilderFactory chatBuilderFactory;
   private final BossBarManager bossBarManager;
@@ -937,6 +941,14 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
   }
 
   void teardown() {
+    exitSeamlessTransferGate();
+    final dev.leafcraft.quicksilver.QuicksilverShardRouter qsRouter =
+        server.getQuicksilverShardRouter();
+    final dev.leafcraft.quicksilver.QuicksilverChunkFanOutStore fanOut =
+        qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+    if (fanOut != null) {
+      fanOut.releaseAllForPlayer(this.getUniqueId());
+    }
     if (connectionInFlight != null) {
       connectionInFlight.disconnect();
     }
@@ -1422,6 +1434,179 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
 
   public BossBarManager getBossBarManager() {
     return bossBarManager;
+  }
+
+  public @Nullable KnownPacksPacket getKnownPacksPacket() {
+    return this.knownPacksPacket;
+  }
+
+  public void setKnownPacksPacket(final @Nullable KnownPacksPacket knownPacksPacket) {
+    this.knownPacksPacket = knownPacksPacket;
+  }
+
+  /**
+   * Installs and activates the zero-trust {@link SeamlessTransferGateHandler} on the client
+   * pipeline with a strict Netty event-loop watchdog timeout ({@code quicksilver-ADR-001}).
+   *
+   * @param timeoutMs strict positive watchdog timeout in milliseconds
+   * @param onTimeout callback invoked on the client event loop if the swap times out
+   * @return {@code true} if the gate was entered, {@code false} if already active or inactive channel
+   */
+  public boolean enterSeamlessTransferGate(final long timeoutMs, final Runnable onTimeout) {
+    if (!connection.getChannel().isActive()) {
+      return false;
+    }
+    if (this.seamlessTransferGate != null) {
+      return false;
+    }
+    final SeamlessTransferGateHandler gate = new SeamlessTransferGateHandler();
+    if (connection.getChannel().pipeline().get(Connections.HANDLER) != null) {
+      connection.getChannel().pipeline().addBefore(
+          Connections.HANDLER, Connections.SEAMLESS_TRANSFER_GATE, gate);
+    } else {
+      connection.getChannel().pipeline().addLast(Connections.SEAMLESS_TRANSFER_GATE, gate);
+    }
+    if (!gate.enterSwappingPipes(connection.getChannel(), timeoutMs, () -> {
+      if (this.seamlessTransferGate == gate) {
+        this.seamlessTransferGate = null;
+      }
+      onTimeout.run();
+    })) {
+      if (connection.getChannel().pipeline().context(gate) != null) {
+        connection.getChannel().pipeline().remove(gate);
+      }
+      return false;
+    }
+    this.seamlessTransferGate = gate;
+    return true;
+  }
+
+  /**
+   * Exits and removes any active {@link SeamlessTransferGateHandler} from the client pipeline.
+   */
+  public void exitSeamlessTransferGate() {
+    final SeamlessTransferGateHandler gate = this.seamlessTransferGate;
+    this.seamlessTransferGate = null;
+    if (gate != null) {
+      gate.exitSwappingPipes();
+    }
+  }
+
+  /**
+   * Initiates a Quicksilver zero-loading-screen in-play server switch to {@code target}.
+   *
+   * <p>Keeps the client in {@code PLAY} state while the proxy performs the target backend's
+   * {@code LOGIN} + {@code CONFIG} handshake and verifies registry parity. If the player is not
+   * eligible, registries mismatch, or the watchdog timeout expires, fails closed and optionally
+   * falls back to {@link #createConnectionRequest(RegisteredServer)}.</p>
+   *
+   * @param target             target registered backend server
+   * @param gateTimeoutMs      strict positive watchdog timeout in milliseconds
+   * @param fallbackToStandard whether to fall back to standard Velocity server switch on mismatch/failure
+   * @return future completing with the connection result
+   */
+  public CompletableFuture<ConnectionRequestBuilder.Result> connectSeamless(
+      final RegisteredServer target,
+      final long gateTimeoutMs,
+      final boolean fallbackToStandard
+  ) {
+    Preconditions.checkNotNull(target, "target");
+    if (gateTimeoutMs <= 0L) {
+      throw new IllegalArgumentException("gateTimeoutMs must be > 0, got " + gateTimeoutMs);
+    }
+    final CompletableFuture<ConnectionRequestBuilder.Result> outer = new CompletableFuture<>();
+    connection.eventLoop().execute(() -> {
+      if (!(target instanceof VelocityRegisteredServer vrs)) {
+        outer.completeExceptionally(new IllegalArgumentException("Not a valid Velocity server."));
+        return;
+      }
+      if (!isActive()) {
+        outer.complete(plainResult(ConnectionRequestBuilder.Status.CONNECTION_CANCELLED, target));
+        return;
+      }
+      if (connectedServer != null
+          && connectedServer.getServer().getServerInfo().equals(target.getServerInfo())) {
+        outer.complete(plainResult(ALREADY_CONNECTED, target));
+        return;
+      }
+      if (connectionInFlight != null
+          || connectedServer == null
+          || !connectedServer.hasCompletedJoin()
+          || connection.getState() != StateRegistry.PLAY
+          || getProtocolVersion().lessThan(ProtocolVersion.MINECRAFT_1_20_2)) {
+        if (fallbackToStandard) {
+          createConnectionRequest(target).connect().whenComplete((res, ex) -> {
+            if (ex != null) {
+              outer.completeExceptionally(ex);
+            } else {
+              outer.complete(res);
+            }
+          });
+        } else {
+          outer.complete(plainResult(ConnectionRequestBuilder.Status.CONNECTION_IN_PROGRESS, target));
+        }
+        return;
+      }
+
+      final VelocityServerConnection con =
+          new VelocityServerConnection(vrs, connectedServer.getServer(), this, server);
+      con.setSeamlessTransfer(true);
+      connectionInFlight = con;
+
+      final boolean entered = enterSeamlessTransferGate(gateTimeoutMs, () -> {
+        logger.warn("[Quicksilver] Seamless transfer gate timed out after {} ms for {} -> {}",
+            gateTimeoutMs, getUsername(), target.getServerInfo().getName());
+        con.disconnect();
+        if (connectionInFlight == con) {
+          connectionInFlight = null;
+        }
+      });
+      if (!entered) {
+        connectionInFlight = null;
+        if (fallbackToStandard) {
+          createConnectionRequest(target).connect().whenComplete((res, ex) -> {
+            if (ex != null) {
+              outer.completeExceptionally(ex);
+            } else {
+              outer.complete(res);
+            }
+          });
+        } else {
+          outer.complete(plainResult(ConnectionRequestBuilder.Status.CONNECTION_IN_PROGRESS, target));
+        }
+        return;
+      }
+
+      con.connect().whenCompleteAsync((result, exception) -> {
+        exitSeamlessTransferGate();
+        if (connectionInFlight == con) {
+          connectionInFlight = null;
+        }
+        if (exception == null && result != null && result.isSuccessful()) {
+          outer.complete(result);
+          return;
+        }
+        con.disconnect();
+        if (fallbackToStandard && isActive()) {
+          logger.info("[Quicksilver] Falling back to standard Velocity transfer for {} -> {}",
+              getUsername(), target.getServerInfo().getName());
+          createConnectionRequest(target).connect().whenComplete((fbRes, fbEx) -> {
+            if (fbEx != null) {
+              outer.completeExceptionally(fbEx);
+            } else {
+              outer.complete(fbRes);
+            }
+          });
+        } else if (exception != null) {
+          outer.completeExceptionally(exception);
+        } else {
+          outer.complete(result != null
+              ? result
+              : plainResult(ConnectionRequestBuilder.Status.CONNECTION_CANCELLED, target));
+        }
+      }, connection.eventLoop());
+    });
+    return outer;
   }
 
   private final class ConnectionRequestBuilderImpl implements ConnectionRequestBuilder {

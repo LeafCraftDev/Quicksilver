@@ -93,6 +93,9 @@ public class TransitionSessionHandler implements MinecraftSessionHandler {
     final RegisteredServer previousServer = serverConn.getPreviousServer().orElse(null);
     final ConnectedPlayer player = serverConn.getPlayer();
     final VelocityServerConnection existingConnection = player.getConnectedServer();
+    final boolean seamlessTransfer = serverConn.isSeamlessTransfer();
+    final Integer previousEntityId = existingConnection != null ? existingConnection.getEntityId() : null;
+    serverConn.setEntityId(packet.getEntityId());
 
     if (existingConnection != null) {
       // Shut down the existing server connection.
@@ -103,8 +106,10 @@ public class TransitionSessionHandler implements MinecraftSessionHandler {
       player.sendKeepAlive();
     }
 
-    // Reset Tablist header and footer to prevent desync
-    player.clearPlayerListHeaderAndFooter();
+    if (!seamlessTransfer) {
+      // Reset Tablist header and footer to prevent desync
+      player.clearPlayerListHeaderAndFooter();
+    }
 
     // Override online mode
     packet.setOnlineMode(player.isOnlineMode());
@@ -117,6 +122,7 @@ public class TransitionSessionHandler implements MinecraftSessionHandler {
           // Make sure we can still transition (player might have disconnected here).
           if (!serverConn.isActive()) {
             // Connection is obsolete.
+            player.exitSeamlessTransferGate();
             serverConn.disconnect();
             return;
           }
@@ -131,7 +137,11 @@ public class TransitionSessionHandler implements MinecraftSessionHandler {
             player.getConnection().setActiveSessionHandler(StateRegistry.PLAY, playHandler);
           }
           assert playHandler != null;
-          playHandler.handleBackendJoinGame(packet, serverConn);
+          if (seamlessTransfer) {
+            playHandler.handleSeamlessBackendJoinGame(packet, serverConn, previousEntityId);
+          } else {
+            playHandler.handleBackendJoinGame(packet, serverConn);
+          }
 
           // Set the new play session handler for the server. We will have nothing more to do
           // with this connection once this task finishes up.
@@ -140,6 +150,9 @@ public class TransitionSessionHandler implements MinecraftSessionHandler {
 
           // Now set the connected server.
           serverConn.getPlayer().setConnectedServer(serverConn);
+          if (seamlessTransfer) {
+            player.exitSeamlessTransferGate();
+          }
 
           // Clean up disabling auto-read while the connected event was being processed.
           // Do this after setting the connection, so no incoming packets are processed before

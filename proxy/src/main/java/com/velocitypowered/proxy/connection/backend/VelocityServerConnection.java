@@ -73,6 +73,8 @@ public class VelocityServerConnection implements MinecraftConnectionAssociation,
   private BackendConnectionPhase connectionPhase = BackendConnectionPhases.UNKNOWN;
   private final Map<Long, Long> pendingPings = new HashMap<>();
   private @MonotonicNonNull Integer entityId;
+  private boolean seamlessTransfer = false;
+  private @Nullable Map<String, byte[]> registryFingerprints;
 
   /**
    * Initializes a new server connection.
@@ -342,6 +344,22 @@ public class VelocityServerConnection implements MinecraftConnectionAssociation,
 
   public void setEntityId(Integer entityId) {
     this.entityId = entityId;
+  }
+
+  public boolean isSeamlessTransfer() {
+    return this.seamlessTransfer;
+  }
+
+  public void setSeamlessTransfer(boolean seamlessTransfer) {
+    this.seamlessTransfer = seamlessTransfer;
+  }
+
+  public @Nullable Map<String, byte[]> getRegistryFingerprints() {
+    return this.registryFingerprints;
+  }
+
+  public void setRegistryFingerprints(@Nullable Map<String, byte[]> registryFingerprints) {
+    this.registryFingerprints = registryFingerprints;
   }
 
   /**

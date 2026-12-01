@@ -69,6 +69,8 @@ import com.velocitypowered.proxy.util.ResourceUtils;
 import com.velocitypowered.proxy.util.VelocityChannelRegistrar;
 import com.velocitypowered.proxy.util.ratelimit.Ratelimiter;
 import com.velocitypowered.proxy.util.ratelimit.Ratelimiters;
+import dev.leafcraft.quicksilver.QuicksilverConfig;
+import dev.leafcraft.quicksilver.QuicksilverShardRouter;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
@@ -175,6 +177,7 @@ public class VelocityServer implements ProxyServer, ForwardingAudience {
   private final VelocityScheduler scheduler;
   private final VelocityChannelRegistrar channelRegistrar = new VelocityChannelRegistrar();
   private final ServerListPingHandler serverListPingHandler;
+  private volatile @Nullable QuicksilverShardRouter quicksilverShardRouter;
 
   VelocityServer(final ProxyOptions options) {
     pluginManager = new VelocityPluginManager(this);
@@ -312,6 +315,19 @@ public class VelocityServer implements ProxyServer, ForwardingAudience {
     // Go ahead and fire the proxy initialization event. We block since plugins should have a chance
     // to fully initialize before we accept any connections to the server.
     eventManager.fire(new ProxyInitializeEvent()).join();
+
+    // Initialize Quicksilver's built-in GoldLeaf shard router (opt-in via quicksilver.toml).
+    try {
+      final QuicksilverConfig qsConfig = QuicksilverConfig.loadOrCreate(
+          Path.of(QuicksilverConfig.DEFAULT_FILE_NAME));
+      if (qsConfig.enabled()) {
+        final QuicksilverShardRouter router = new QuicksilverShardRouter(this, qsConfig);
+        router.start();
+        this.quicksilverShardRouter = router;
+      }
+    } catch (final IOException | IllegalArgumentException ex) {
+      logger.error("[Quicksilver S-004] Failed to initialize quicksilver.toml shard router", ex);
+    }
 
     // init console permissions after plugins are loaded
     console.setupPermissions();
@@ -605,6 +621,11 @@ public class VelocityServer implements ProxyServer, ForwardingAudience {
 
       // Stop accepting new connections, but keep DNS available to pre-shutdown handlers.
       cm.closeEndpoints(true);
+      final QuicksilverShardRouter activeRouter = this.quicksilverShardRouter;
+      this.quicksilverShardRouter = null;
+      if (activeRouter != null) {
+        activeRouter.close();
+      }
 
       try {
         eventManager.fire(new ProxyPreShutdownEvent())
@@ -706,6 +727,10 @@ public class VelocityServer implements ProxyServer, ForwardingAudience {
 
   public @MonotonicNonNull Ratelimiter<InetAddress> getIpAttemptLimiter() {
     return ipAttemptLimiter;
+  }
+
+  public @Nullable QuicksilverShardRouter getQuicksilverShardRouter() {
+    return this.quicksilverShardRouter;
   }
 
   public @MonotonicNonNull Ratelimiter<UUID> getCommandRateLimiter() {

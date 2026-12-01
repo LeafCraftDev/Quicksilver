@@ -163,7 +163,11 @@ public class LoginSessionHandler implements MinecraftSessionHandler {
       if (player.getClientSettingsPacket() != null) {
         smc.write(player.getClientSettingsPacket());
       }
-      if (player.getConnection().getActiveSessionHandler() instanceof ClientPlaySessionHandler clientPlaySessionHandler) {
+      if (serverConn.isSeamlessTransfer()) {
+        // Quicksilver seamless transfer: keep the client in PLAY state while the proxy
+        // completes the target backend's CONFIG handshake and verifies registry parity.
+        smc.setAutoReading(true);
+      } else if (player.getConnection().getActiveSessionHandler() instanceof ClientPlaySessionHandler clientPlaySessionHandler) {
         smc.setAutoReading(false);
         clientPlaySessionHandler.doSwitch().thenRunAsync(() -> smc.setAutoReading(true), smc.eventLoop());
       } else {

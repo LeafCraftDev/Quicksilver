@@ -40,6 +40,7 @@ import com.velocitypowered.proxy.connection.backend.BungeeCordMessageResponder;
 import com.velocitypowered.proxy.connection.backend.VelocityServerConnection;
 import com.velocitypowered.proxy.connection.forge.legacy.LegacyForgeConstants;
 import com.velocitypowered.proxy.connection.player.resourcepack.ResourcePackResponseBundle;
+import com.velocitypowered.proxy.connection.registry.DimensionInfo;
 import com.velocitypowered.proxy.protocol.MinecraftPacket;
 import com.velocitypowered.proxy.protocol.StateRegistry;
 import com.velocitypowered.proxy.protocol.netty.MinecraftDecoder;
@@ -84,6 +85,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -118,6 +120,8 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
 
   private final ConnectedPlayer player;
   private boolean spawned = false;
+  private int lastDimension = Integer.MIN_VALUE;
+  private @Nullable DimensionInfo lastDimensionInfo;
   private final List<UUID> serverBossBars = new ArrayList<>();
   private final Queue<PluginMessagePacket> loginPluginMessages = new ConcurrentLinkedQueue<>();
   private final AtomicLong loginPluginMessagesBytes = new AtomicLong();
@@ -619,6 +623,7 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
 
       // Config state clears everything in the client. No need to clear later.
       spawned = false;
+      releaseQuicksilverFanOutChunks();
       player.clearPlayerListHeaderAndFooterSilent();
       player.getTabList().clearAllSilent();
       if (player.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_1_20_2)) {
@@ -642,6 +647,8 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
    */
   public void handleBackendJoinGame(JoinGamePacket joinGame, VelocityServerConnection destination) {
     final MinecraftConnection serverMc = destination.ensureConnected();
+    this.lastDimension = joinGame.getDimension();
+    this.lastDimensionInfo = joinGame.getDimensionInfo();
 
     if (!spawned) {
       // The player wasn't spawned in yet, so we don't need to do anything special. Just send
@@ -709,6 +716,83 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
     player.getConnection().flush();
     serverMc.flush();
     destination.completeJoin();
+  }
+
+  /**
+   * Handles a {@link JoinGamePacket} received during a Quicksilver seamless in-play shard swap
+   * ({@code quicksilver-ADR-001}, {@code rtp-proxy-ADR-021}).
+   *
+   * <p>Keeps the client in {@code PLAY} state without emitting a full {@code JoinGamePacket}
+   * (avoiding the terrain loading screen and chunk-cache wipe). Only emits a sanitized
+   * {@link RespawnPacket} with {@code dataToKeep = 0x03} when the dimension actually changes,
+   * allowing the target GoldLeaf shard to stream ready chunks naturally.</p>
+   *
+   * @param joinGame         the target backend's join game packet
+   * @param destination      the target backend server connection
+   * @param previousEntityId the player's entity ID on the previous shard, if known
+   */
+  public void handleSeamlessBackendJoinGame(
+      final JoinGamePacket joinGame,
+      final VelocityServerConnection destination,
+      final @Nullable Integer previousEntityId
+  ) {
+    final MinecraftConnection serverMc = destination.ensureConnected();
+    this.spawned = true;
+
+    final boolean dimensionChanged = this.lastDimension != joinGame.getDimension()
+        || !Objects.equals(this.lastDimensionInfo, joinGame.getDimensionInfo());
+    this.lastDimension = joinGame.getDimension();
+    this.lastDimensionInfo = joinGame.getDimensionInfo();
+
+    if (dimensionChanged) {
+      releaseQuicksilverFanOutChunks();
+      final RespawnPacket respawn = RespawnPacket.fromJoinGame(joinGame);
+      // Preserve client attributes and metadata (0x01 | 0x02) across seamless dimension change.
+      respawn.setDataToKeep((byte) 0x03);
+      player.getConnection().delayedWrite(respawn);
+    }
+
+    // Tell the target shard about the proxy's and client's plugin message channels.
+    final ProtocolVersion serverVersion = serverMc.getProtocolVersion();
+    final Collection<ChannelIdentifier> channels = server.getChannelRegistrar()
+        .getChannelsForProtocol(serverVersion);
+    if (!channels.isEmpty()) {
+      serverMc.delayedWrite(constructChannelsPacket(serverVersion, channels));
+    }
+    if (!player.getClientsideChannels().isEmpty()) {
+      serverMc.delayedWrite(constructChannelsPacket(serverVersion, player.getClientsideChannels()));
+    }
+
+    if (previousEntityId != null && previousEntityId != joinGame.getEntityId()) {
+      logger.debug("[Quicksilver] Seamless shard swap for {}: entityId {} -> {}",
+          player.getUsername(), previousEntityId, joinGame.getEntityId());
+    }
+
+    player.getConnection().flush();
+    serverMc.flush();
+    destination.completeJoin();
+  }
+
+  /**
+   * Returns the player's current dimension registry identifier if known.
+   *
+   * @return current dimension identifier or {@code null}
+   */
+  public @Nullable String getCurrentDimensionId() {
+    if (this.lastDimensionInfo != null && this.lastDimensionInfo.getRegistryIdentifier() != null) {
+      return this.lastDimensionInfo.getRegistryIdentifier();
+    }
+    return null;
+  }
+
+  private void releaseQuicksilverFanOutChunks() {
+    final dev.leafcraft.quicksilver.QuicksilverShardRouter qsRouter =
+        server.getQuicksilverShardRouter();
+    final dev.leafcraft.quicksilver.QuicksilverChunkFanOutStore fanOut =
+        qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+    if (fanOut != null) {
+      fanOut.releaseAllForPlayer(player.getUniqueId());
+    }
   }
 
   private void doFastClientServerSwitch(JoinGamePacket joinGame) {

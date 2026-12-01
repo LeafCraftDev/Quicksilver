@@ -45,6 +45,7 @@ import com.velocitypowered.proxy.connection.player.resourcepack.VelocityResource
 import com.velocitypowered.proxy.connection.player.resourcepack.handler.ResourcePackHandler;
 import com.velocitypowered.proxy.connection.util.ConnectionMessages;
 import com.velocitypowered.proxy.protocol.MinecraftPacket;
+import com.velocitypowered.proxy.protocol.ProtocolUtils;
 import com.velocitypowered.proxy.protocol.StateRegistry;
 import com.velocitypowered.proxy.protocol.netty.MinecraftDecoder;
 import com.velocitypowered.proxy.protocol.netty.MinecraftVarintFrameDecoder;
@@ -71,6 +72,9 @@ import com.velocitypowered.proxy.protocol.packet.chat.ComponentHolder;
 import com.velocitypowered.proxy.protocol.packet.config.StartUpdatePacket;
 import com.velocitypowered.proxy.protocol.util.DeferredByteBufHolder;
 import com.velocitypowered.proxy.protocol.util.PluginMessageUtil;
+import dev.leafcraft.quicksilver.QuicksilverChunkFanOutStore;
+import dev.leafcraft.quicksilver.QuicksilverChunkRefCodec;
+import dev.leafcraft.quicksilver.QuicksilverShardRouter;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
@@ -94,6 +98,8 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   private static final int MAXIMUM_PACKETS_TO_FLUSH =
       Integer.getInteger("velocity.max-packets-per-flush", 8192);
   private static final int LARGE_PACKET_THRESHOLD = 1024 * 128;
+  private static final int PACKET_ID_FORGET_LEVEL_CHUNK_26_3 = 0x26;
+  private static final int PACKET_ID_LEVEL_CHUNK_WITH_LIGHT_26_3 = 0x2E;
 
   private final VelocityServer server;
   private final VelocityServerConnection serverConn;
@@ -102,6 +108,7 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   private final BungeeCordMessageResponder bungeecordMessageResponder;
   private boolean exceptionTriggered = false;
   private int packetsFlushed;
+  private QuicksilverChunkRefCodec.ChunkRefFrame pendingChunkTag;
 
   BackendPlaySessionHandler(VelocityServer server, VelocityServerConnection serverConn) {
     this.server = server;
@@ -130,6 +137,14 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
       ));
     }
 
+    final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+    if (qsRouter != null && qsRouter.getChunkFanOutStore() != null
+        && playerConnection.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_26_3)) {
+      serverMc.write(new PluginMessagePacket(
+          QuicksilverChunkRefCodec.CHANNEL,
+          QuicksilverChunkRefCodec.encodeCapabilityHello()
+      ));
+    }
   }
 
   @Override
@@ -298,6 +313,11 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
 
   @Override
   public boolean handle(PluginMessagePacket packet) {
+    if (QuicksilverChunkRefCodec.CHANNEL.equals(packet.getChannel())) {
+      handleQuicksilverChunkRef(packet);
+      return true;
+    }
+
     if (bungeecordMessageResponder.process(packet)) {
       return true;
     }
@@ -473,14 +493,130 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
     }
   }
 
+  private void handleQuicksilverChunkRef(final PluginMessagePacket packet) {
+    final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+    final QuicksilverChunkFanOutStore fanOut =
+        qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+    if (fanOut == null) {
+      return;
+    }
+    final QuicksilverChunkRefCodec.ChunkRefFrame frame =
+        QuicksilverChunkRefCodec.decodeChunkFrame(packet.content());
+    if (frame == null) {
+      logger.warn(
+          "[Quicksilver-ChunkRef S-004] Ignoring malformed quicksilver:chunk_ref frame from {}",
+          serverConn.getServerInfo().getName()
+      );
+      return;
+    }
+    if (frame.opcode() == QuicksilverChunkRefCodec.OP_CHUNK_TAG) {
+      this.pendingChunkTag = frame;
+      return;
+    }
+    if (frame.opcode() == QuicksilverChunkRefCodec.OP_CHUNK_REF) {
+      final QuicksilverChunkFanOutStore.ChunkContentKey key =
+          new QuicksilverChunkFanOutStore.ChunkContentKey(
+              frame.worldId(), frame.chunkX(), frame.chunkZ(), frame.contentHash());
+      final QuicksilverChunkFanOutStore.AcquireResult res =
+          fanOut.acquireOrReuse(serverConn.getPlayer().getUniqueId(), key, null);
+      if (res.alreadyHeldByPlayer()) {
+        return;
+      }
+      if (res.sharedSlice() != null) {
+        final boolean huge = res.sharedSlice().readableBytes() > LARGE_PACKET_THRESHOLD;
+        playerConnection.delayedWrite(res.sharedSlice());
+        if (huge || ++packetsFlushed >= MAXIMUM_PACKETS_TO_FLUSH) {
+          playerConnection.flush();
+          packetsFlushed = 0;
+        }
+        return;
+      }
+      // Digest miss race: request a full chunk resend from the backend shard
+      final MinecraftConnection serverMc = serverConn.getConnection();
+      if (serverMc != null && !serverMc.isClosed()) {
+        serverMc.write(new PluginMessagePacket(
+            QuicksilverChunkRefCodec.CHANNEL,
+            QuicksilverChunkRefCodec.encodeChunkFrame(
+                QuicksilverChunkRefCodec.OP_CHUNK_MISS,
+                frame.chunkX(),
+                frame.chunkZ(),
+                frame.contentHash(),
+                frame.worldId()
+            )
+        ));
+      }
+    }
+  }
+
   @Override
   public void handleUnknown(ByteBuf buf) {
+    final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+    final QuicksilverChunkFanOutStore fanOut =
+        qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+    if (fanOut != null && buf.isReadable()
+        && playerConnection.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_26_3)) {
+      final int readerIdx = buf.readerIndex();
+      try {
+        final int packetId = ProtocolUtils.readVarInt(buf);
+        if (packetId == PACKET_ID_LEVEL_CHUNK_WITH_LIGHT_26_3 && buf.readableBytes() >= 8) {
+          final int chunkX = buf.readInt();
+          final int chunkZ = buf.readInt();
+          buf.readerIndex(readerIdx);
+          final QuicksilverChunkRefCodec.ChunkRefFrame tag = this.pendingChunkTag;
+          this.pendingChunkTag = null;
+          final String worldId;
+          final long contentHash;
+          if (tag != null && tag.chunkX() == chunkX && tag.chunkZ() == chunkZ) {
+            worldId = tag.worldId();
+            contentHash = tag.contentHash();
+          } else {
+            worldId = resolveCurrentWorldId();
+            contentHash = QuicksilverChunkFanOutStore.computeBufHash64(buf);
+          }
+          final QuicksilverChunkFanOutStore.ChunkContentKey key =
+              new QuicksilverChunkFanOutStore.ChunkContentKey(
+                  worldId, chunkX, chunkZ, contentHash);
+          final QuicksilverChunkFanOutStore.AcquireResult res = fanOut.acquireOrReuse(
+              serverConn.getPlayer().getUniqueId(), key, buf);
+          if (res.alreadyHeldByPlayer()) {
+            return;
+          }
+          if (res.sharedSlice() != null) {
+            final boolean huge = res.sharedSlice().readableBytes() > LARGE_PACKET_THRESHOLD;
+            playerConnection.delayedWrite(res.sharedSlice());
+            if (huge || ++packetsFlushed >= MAXIMUM_PACKETS_TO_FLUSH) {
+              playerConnection.flush();
+              packetsFlushed = 0;
+            }
+            return;
+          }
+        } else if (packetId == PACKET_ID_FORGET_LEVEL_CHUNK_26_3 && buf.readableBytes() >= 8) {
+          final long packedPos = buf.readLong();
+          final int chunkX = (int) packedPos;
+          final int chunkZ = (int) (packedPos >> 32);
+          buf.readerIndex(readerIdx);
+          fanOut.release(serverConn.getPlayer().getUniqueId(), resolveCurrentWorldId(),
+              chunkX, chunkZ);
+        } else {
+          buf.readerIndex(readerIdx);
+        }
+      } catch (final RuntimeException ex) {
+        buf.readerIndex(readerIdx);
+      }
+    }
     boolean huge = buf.readableBytes() > LARGE_PACKET_THRESHOLD;
     playerConnection.delayedWrite(buf.retain());
     if (huge || ++packetsFlushed >= MAXIMUM_PACKETS_TO_FLUSH) {
       playerConnection.flush();
       packetsFlushed = 0;
     }
+  }
+
+  private String resolveCurrentWorldId() {
+    if (playerSessionHandler != null && playerSessionHandler.getCurrentDimensionId() != null) {
+      return playerSessionHandler.getCurrentDimensionId();
+    }
+    return "minecraft:overworld";
   }
 
   @Override
@@ -503,6 +639,14 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   @Override
   public void disconnected() {
     serverConn.getServer().removePlayer(serverConn.getPlayer());
+    if (!serverConn.isGracefulDisconnect()) {
+      final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+      final QuicksilverChunkFanOutStore fanOut =
+          qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+      if (fanOut != null) {
+        fanOut.releaseAllForPlayer(serverConn.getPlayer().getUniqueId());
+      }
+    }
     if (!serverConn.isGracefulDisconnect() && !exceptionTriggered) {
       if (server.getConfiguration().isFailoverOnUnexpectedServerDisconnect()) {
         serverConn.getPlayer().handleConnectionException(serverConn.getServer(),

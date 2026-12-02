@@ -769,7 +769,19 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
     boolean kickedFromCurrent = connectedServer == null || connectedServer.getServer().equals(rs);
     ServerKickResult result;
     if (kickedFromCurrent) {
-      Optional<RegisteredServer> next = getNextServerToTry(rs);
+      Optional<RegisteredServer> next = Optional.empty();
+      final dev.leafcraft.quicksilver.QuicksilverShardRouter qsRouter =
+          server.getQuicksilverShardRouter();
+      if (qsRouter != null) {
+        final dev.leafcraft.quicksilver.QuicksilverShardRouter.FailoverEvacuationResult ev =
+            qsRouter.onBackendDisconnected(rs.getServerInfo().getName());
+        if (ev.targetServerName() != null) {
+          next = server.getServer(ev.targetServerName());
+        }
+      }
+      if (next.isEmpty()) {
+        next = getNextServerToTry(rs);
+      }
       result =
           next.map(RedirectPlayer::create).orElseGet(() -> DisconnectPlayer.create(friendlyReason));
     } else {
@@ -948,6 +960,9 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
         qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
     if (fanOut != null) {
       fanOut.releaseAllForPlayer(this.getUniqueId());
+    }
+    if (qsRouter != null && qsRouter.getGlobalTabListManager() != null) {
+      qsRouter.getGlobalTabListManager().onPlayerDisconnected(this.getUniqueId());
     }
     if (connectionInFlight != null) {
       connectionInFlight.disconnect();

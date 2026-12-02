@@ -25,7 +25,13 @@ import com.velocitypowered.proxy.VelocityServer;
 import com.velocitypowered.proxy.connection.client.ConnectedPlayer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -57,11 +63,31 @@ import org.checkerframework.checker.nullness.qual.Nullable;
 public final class QuicksilverShardRouter implements AutoCloseable {
 
   private static final Logger LOGGER = LogManager.getLogger(QuicksilverShardRouter.class);
+  private static final byte[] EHRW_DOMAIN_PREFIX = "GL-HRW-v1\0".getBytes(StandardCharsets.UTF_8);
+  private static final double TWO_POW_53 = (double) (1L << 53);
+  private static final double MAX_STRICT_UNIT = Math.nextDown(1.0D);
+  private static final int SUPER_REGION_SIZE = 4;
 
   /**
-   * Key for an epoch-fenced region lease entry.
+   * Key for an epoch-fenced region lease entry, scoped by multi-realm {@code serverGroup}
+   * ({@code goldleaf-ADR-036} §3.10).
    */
-  public record LeaseKey(String worldId, int sectionX, int sectionZ) {
+  public record LeaseKey(String serverGroup, String worldId, int sectionX, int sectionZ) {
+    /**
+     * Normalizes {@code serverGroup} to lowercase, defaulting blank values to
+     * {@link QuicksilverConfig#DEFAULT_SERVER_GROUP}.
+     */
+    public LeaseKey {
+      serverGroup = normalizeServerGroup(serverGroup);
+    }
+
+    /**
+     * Backward-compatible constructor defaulting {@code serverGroup} to
+     * {@link QuicksilverConfig#DEFAULT_SERVER_GROUP}.
+     */
+    public LeaseKey(final String worldId, final int sectionX, final int sectionZ) {
+      this(QuicksilverConfig.DEFAULT_SERVER_GROUP, worldId, sectionX, sectionZ);
+    }
   }
 
   /**
@@ -112,7 +138,11 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   private final LongSupplier clockMillis;
   private final ConcurrentHashMap<LeaseKey, QuicksilverLshdCodec.LeaseSync> leases =
       new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<LeaseKey, QuicksilverLshdCodec.CrowdOffloadSync>
+      crowdOffloadRosters = new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, ShardHeartbeatState> shardHeartbeats =
+      new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<String, String> shardServerGroups =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<String, Long> lastHeartbeatSeqByOrigin =
       new ConcurrentHashMap<>();
@@ -124,9 +154,11 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       new ConcurrentHashMap<>();
   private final AtomicLong membershipEpoch = new AtomicLong(1L);
   private final AtomicLong membershipFrameSeq = new AtomicLong(0L);
+  private final Object gossipSendLock = new Object();
   private final Set<UUID> inFlightHandoffs = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<UUID, Long> lastHandoffMillis = new ConcurrentHashMap<>();
   private final @Nullable QuicksilverChunkFanOutStore chunkFanOutStore;
+  private final @Nullable QuicksilverGlobalTabListManager globalTabListManager;
   private volatile @Nullable QuicksilverLshdListener listener;
   private volatile @Nullable ScheduledExecutorService gossipExecutor;
 
@@ -182,6 +214,86 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     this.chunkFanOutStore = config.chunkFanoutDedupEnabled()
         ? new QuicksilverChunkFanOutStore()
         : null;
+    this.globalTabListManager = (config.enabled() && config.globalTabListEnabled())
+        ? new QuicksilverGlobalTabListManager()
+        : null;
+    this.shardServerGroups.putAll(config.shardToServerGroup());
+  }
+
+  /**
+   * Resolves the normalized multi-realm {@code serverGroup} for {@code shardId}
+   * ({@code goldleaf-ADR-036} §3.10).
+   *
+   * @param shardId GoldLeaf shard identifier
+   * @return normalized lowercase server group
+   */
+  public String resolveServerGroupForShard(final String shardId) {
+    if (shardId == null || shardId.isBlank()) {
+      return QuicksilverConfig.DEFAULT_SERVER_GROUP;
+    }
+    final String learned = this.shardServerGroups.get(shardId);
+    if (learned != null) {
+      return learned;
+    }
+    return this.config.resolveServerGroup(shardId);
+  }
+
+  /**
+   * Returns {@code true} when {@code shardId} is known to the active Quicksilver shard router
+   * (via config, heartbeats, membership gossip, or active leases).
+   *
+   * @param shardId backend server name
+   * @return {@code true} if managed as a GoldLeaf shard
+   */
+  public boolean isManagedShard(final @Nullable String shardId) {
+    if (!this.config.enabled() || shardId == null || shardId.isBlank()) {
+      return false;
+    }
+    if (shardId.equals(this.config.defaultShard())
+        || this.shardHeartbeats.containsKey(shardId)
+        || this.shardMembers.containsKey(shardId)
+        || this.shardServerGroups.containsKey(shardId)) {
+      return true;
+    }
+    for (final QuicksilverLshdCodec.LeaseSync lease : this.leases.values()) {
+      if (shardId.equals(lease.ownerShardId())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Returns {@code true} when both {@code fromShardId} and {@code toShardId} are distinct managed
+   * shards belonging to the same sharded {@code server-group}.
+   *
+   * <p>Manual {@code /server} jumps between two shards of the same spatial realm conflict with
+   * lease ownership and immediately bounce the player back; cross-realm switches (e.g. survival to
+   * factions or an unmanaged lobby) remain allowed.</p>
+   *
+   * @param fromShardId player's current backend server name
+   * @param toShardId   requested target backend server name
+   * @return {@code true} if both are distinct managed shards in the same realm
+   */
+  public boolean isSameManagedShardGroup(
+      final @Nullable String fromShardId,
+      final @Nullable String toShardId
+  ) {
+    if (fromShardId == null || toShardId == null || fromShardId.equals(toShardId)) {
+      return false;
+    }
+    if (!this.isManagedShard(fromShardId) || !this.isManagedShard(toShardId)) {
+      return false;
+    }
+    return this.resolveServerGroupForShard(fromShardId)
+        .equals(this.resolveServerGroupForShard(toShardId));
+  }
+
+  private static String normalizeServerGroup(final @Nullable String raw) {
+    if (raw == null || raw.isBlank()) {
+      return QuicksilverConfig.DEFAULT_SERVER_GROUP;
+    }
+    return raw.trim().toLowerCase(Locale.ROOT);
   }
 
   /**
@@ -192,6 +304,16 @@ public final class QuicksilverShardRouter implements AutoCloseable {
    */
   public @Nullable QuicksilverChunkFanOutStore getChunkFanOutStore() {
     return this.chunkFanOutStore;
+  }
+
+  /**
+   * Returns the proxy-owned global tab list manager when sharding and
+   * {@code global-tab-list-enabled = true}, or {@code null} when disabled.
+   *
+   * @return active global tab list manager, or {@code null}
+   */
+  public @Nullable QuicksilverGlobalTabListManager getGlobalTabListManager() {
+    return this.globalTabListManager;
   }
 
   /**
@@ -214,6 +336,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
         this::onPlayerHandoff,
         this::onShardHeartbeat,
         this::onClusterMembershipSync,
+        this::onCrowdOffloadSync,
         this.config.clusterSecret()
     );
     final ScheduledExecutorService exec = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -252,7 +375,9 @@ public final class QuicksilverShardRouter implements AutoCloseable {
    */
   public boolean onLeaseSync(final QuicksilverLshdCodec.LeaseSync incoming) {
     Objects.requireNonNull(incoming, "incoming");
-    final LeaseKey key = new LeaseKey(incoming.worldId(), incoming.sectionX(), incoming.sectionZ());
+    final String serverGroup = this.resolveServerGroupForShard(incoming.ownerShardId());
+    final LeaseKey key = new LeaseKey(
+        serverGroup, incoming.worldId(), incoming.sectionX(), incoming.sectionZ());
     final boolean[] accepted = {false};
     this.leases.compute(key, (ignored, existing) -> {
       if (existing != null && incoming.leaseEpoch() < existing.leaseEpoch()) {
@@ -294,6 +419,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       return false;
     }
     this.shardHeartbeats.put(heartbeat.nodeId(), new ShardHeartbeatState(heartbeat, now));
+    this.shardServerGroups.put(heartbeat.nodeId(), normalizeServerGroup(heartbeat.serverGroup()));
     final int state = heartbeat.isDraining()
         ? QuicksilverLshdCodec.MEMBER_STATE_DRAINING
         : QuicksilverLshdCodec.MEMBER_STATE_ACTIVE;
@@ -551,7 +677,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     return new QuicksilverLshdCodec.ClusterMembershipSync(
         this.config.proxyId(),
         this.membershipEpoch.get(),
-        this.membershipFrameSeq.incrementAndGet(),
+        this.membershipFrameSeq.updateAndGet(prev -> Math.max(prev + 1L, now)),
         0,
         now,
         shards,
@@ -567,42 +693,48 @@ public final class QuicksilverShardRouter implements AutoCloseable {
    * @return number of datagrams sent
    */
   public int broadcastMembershipGossip() {
-    final QuicksilverLshdListener active = this.listener;
-    if (active == null || active.isClosed()) {
-      return 0;
-    }
-    final byte[] frameBytes;
-    try {
-      frameBytes = QuicksilverLshdCodec.encodeClusterMembershipSync(
-          this.buildMembershipSync(), this.config.clusterSecret());
-    } catch (final IOException ex) {
-      LOGGER.warn("[Quicksilver S-004] Failed to encode 0x1F membership gossip: {}",
-          ex.getMessage());
-      return 0;
-    }
-    int sent = 0;
-    for (final String peerEndpoint : this.config.peerProxies()) {
-      final InetSocketAddress addr = parseHostPort(peerEndpoint);
-      if (addr != null && active.sendFrame(addr, frameBytes)) {
-        sent++;
+    synchronized (this.gossipSendLock) {
+      final QuicksilverLshdListener active = this.listener;
+      if (active == null || active.isClosed()) {
+        return 0;
       }
-    }
-    for (final QuicksilverLshdCodec.ProxyMemberRecord proxy : this.proxyMembers.values()) {
-      if (!proxy.lshdHost().isBlank() && proxy.lshdPort() > 0) {
-        if (active.sendFrame(new InetSocketAddress(proxy.lshdHost(), proxy.lshdPort()), frameBytes)) {
+      final byte[] frameBytes;
+      try {
+        frameBytes = QuicksilverLshdCodec.encodeClusterMembershipSync(
+            this.buildMembershipSync(), this.config.clusterSecret());
+      } catch (final IOException ex) {
+        LOGGER.warn("[Quicksilver S-004] Failed to encode 0x1F membership gossip: {}",
+            ex.getMessage());
+        return 0;
+      }
+      int sent = 0;
+      final Set<InetSocketAddress> sentTargets = new java.util.HashSet<>();
+      for (final String peerEndpoint : this.config.peerProxies()) {
+        final InetSocketAddress addr = parseHostPort(peerEndpoint);
+        if (addr != null && !addr.isUnresolved() && sentTargets.add(addr)
+            && active.sendFrame(addr, frameBytes)) {
           sent++;
         }
       }
-    }
-    for (final QuicksilverLshdCodec.ShardMemberRecord shard : this.shardMembers.values()) {
-      if (shard.state() != QuicksilverLshdCodec.MEMBER_STATE_SUSPECT
-          && !shard.lshdHost().isBlank() && shard.lshdPort() > 0) {
-        if (active.sendFrame(new InetSocketAddress(shard.lshdHost(), shard.lshdPort()), frameBytes)) {
-          sent++;
+      for (final QuicksilverLshdCodec.ProxyMemberRecord proxy : this.proxyMembers.values()) {
+        if (!proxy.lshdHost().isBlank() && proxy.lshdPort() > 0) {
+          final InetSocketAddress addr = new InetSocketAddress(proxy.lshdHost(), proxy.lshdPort());
+          if (!addr.isUnresolved() && sentTargets.add(addr) && active.sendFrame(addr, frameBytes)) {
+            sent++;
+          }
         }
       }
+      for (final QuicksilverLshdCodec.ShardMemberRecord shard : this.shardMembers.values()) {
+        if (shard.state() != QuicksilverLshdCodec.MEMBER_STATE_SUSPECT
+            && !shard.lshdHost().isBlank() && shard.lshdPort() > 0) {
+          final InetSocketAddress addr = new InetSocketAddress(shard.lshdHost(), shard.lshdPort());
+          if (!addr.isUnresolved() && sentTargets.add(addr) && active.sendFrame(addr, frameBytes)) {
+            sent++;
+          }
+        }
+      }
+      return sent;
     }
-    return sent;
   }
 
   /**
@@ -631,8 +763,9 @@ public final class QuicksilverShardRouter implements AutoCloseable {
             now
         ));
 
-    final Optional<String> targetShardOpt =
-        this.selectPreferredActiveShardId(this.config.localeGroup(), failedShardId);
+    final String failedServerGroup = this.resolveServerGroupForShard(failedShardId);
+    final Optional<String> targetShardOpt = this.selectPreferredActiveShardId(
+        this.config.localeGroup(), failedShardId, failedServerGroup);
     if (targetShardOpt.isEmpty()) {
       final long epoch = this.membershipEpoch.incrementAndGet();
       this.broadcastMembershipGossip();
@@ -644,6 +777,9 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     final String targetShardId = targetShardOpt.get();
     final List<QuicksilverLshdCodec.LeaseSync> evacuated = new ArrayList<>();
     for (final Map.Entry<LeaseKey, QuicksilverLshdCodec.LeaseSync> entry : this.leases.entrySet()) {
+      if (!failedServerGroup.equals(entry.getKey().serverGroup())) {
+        continue;
+      }
       final QuicksilverLshdCodec.LeaseSync updated = this.leases.computeIfPresent(
           entry.getKey(),
           (ignored, existing) -> {
@@ -741,6 +877,86 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   }
 
   /**
+   * Ingests an authenticated {@code 0x1E} {@link QuicksilverLshdCodec.CrowdOffloadSync} frame,
+   * rejecting fail-closed when wall-clock skew exceeds {@code clockSkewMaxMs} or when
+   * {@code leaseEpoch}/{@code primaryShardId} does not match the active {@code 0x13} lease
+   * ({@code goldleaf-ADR-036} §3.3.2, {@code S-004}).
+   *
+   * @param sync decoded crowd-offload roster
+   * @return {@code true} if accepted, {@code false} if rejected fail-closed
+   */
+  public boolean onCrowdOffloadSync(final QuicksilverLshdCodec.CrowdOffloadSync sync) {
+    Objects.requireNonNull(sync, "sync");
+    final long now = this.clockMillis.getAsLong();
+    final long skew = Math.abs(now - sync.timestampMillis());
+    if (this.config.clockSkewMaxMs() > 0L && skew > this.config.clockSkewMaxMs()) {
+      LOGGER.warn("[Quicksilver S-004] Rejected 0x1E crowd-offload sync for {}({},{}) due to "
+          + "clock skew {} ms", sync.worldId(), sync.sectionX(), sync.sectionZ(), skew);
+      return false;
+    }
+    final String serverGroup = this.resolveServerGroupForShard(sync.primaryShardId());
+    final LeaseKey key = new LeaseKey(serverGroup, sync.worldId(), sync.sectionX(), sync.sectionZ());
+    final QuicksilverLshdCodec.LeaseSync activeLease = this.leases.get(key);
+    if (activeLease == null
+        || !activeLease.ownerShardId().equals(sync.primaryShardId())
+        || activeLease.leaseEpoch() != sync.leaseEpoch()) {
+      LOGGER.warn("[Quicksilver S-004] Rejected 0x1E crowd-offload sync for {}({},{}): "
+          + "leaseEpoch/primary mismatch (got {}@{})",
+          sync.worldId(), sync.sectionX(), sync.sectionZ(),
+          sync.primaryShardId(), sync.leaseEpoch());
+      return false;
+    }
+    if (sync.offloadShardIds().isEmpty()
+        || (sync.expiresAtMillis() > 0L && sync.expiresAtMillis() <= now)) {
+      this.crowdOffloadRosters.remove(key);
+      return true;
+    }
+    this.crowdOffloadRosters.put(key, sync);
+    return true;
+  }
+
+  /**
+   * Returns the unexpired {@code 0x1E} crowd-offload roster for a section, if any.
+   *
+   * @param worldId  Minecraft world ID
+   * @param sectionX region section X
+   * @param sectionZ region section Z
+   * @return active crowd-offload roster, if any
+   */
+  public Optional<QuicksilverLshdCodec.CrowdOffloadSync> getCrowdOffloadRoster(
+      final String worldId,
+      final int sectionX,
+      final int sectionZ
+  ) {
+    return this.getCrowdOffloadRoster(
+        worldId, sectionX, sectionZ, QuicksilverConfig.DEFAULT_SERVER_GROUP);
+  }
+
+  /**
+   * Returns the unexpired {@code 0x1E} crowd-offload roster for a section within
+   * {@code serverGroup}, if any.
+   */
+  public Optional<QuicksilverLshdCodec.CrowdOffloadSync> getCrowdOffloadRoster(
+      final String worldId,
+      final int sectionX,
+      final int sectionZ,
+      final @Nullable String serverGroup
+  ) {
+    final long now = this.clockMillis.getAsLong();
+    final LeaseKey key = new LeaseKey(
+        normalizeServerGroup(serverGroup), worldId, sectionX, sectionZ);
+    final QuicksilverLshdCodec.CrowdOffloadSync roster = this.crowdOffloadRosters.get(key);
+    if (roster == null) {
+      return Optional.empty();
+    }
+    if (roster.expiresAtMillis() > 0L && roster.expiresAtMillis() <= now) {
+      this.crowdOffloadRosters.remove(key, roster);
+      return Optional.empty();
+    }
+    return Optional.of(roster);
+  }
+
+  /**
    * Resolves the owning Velocity server name for a region section if a non-expired lease exists,
    * otherwise falls back to {@link QuicksilverConfig#defaultShard()} if configured. Avoids routing
    * new logins onto shards marked {@code DRAINING} via {@code 0x1D} when a healthy non-draining
@@ -779,16 +995,37 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       final int sectionZ,
       final String preferredLocaleGroup
   ) {
+    return this.resolveServerForSection(
+        worldId, sectionX, sectionZ, preferredLocaleGroup, QuicksilverConfig.DEFAULT_SERVER_GROUP);
+  }
+
+  /**
+   * Resolves the owning Velocity server name for a region section strictly within
+   * {@code serverGroup} ({@code goldleaf-ADR-036} §3.9.4, §3.10).
+   */
+  public Optional<String> resolveServerForSection(
+      final String worldId,
+      final int sectionX,
+      final int sectionZ,
+      final String preferredLocaleGroup,
+      final @Nullable String serverGroup
+  ) {
     final long now = this.clockMillis.getAsLong();
-    final QuicksilverLshdCodec.LeaseSync lease =
-        this.leases.get(new LeaseKey(worldId, sectionX, sectionZ));
+    final String normGroup = normalizeServerGroup(serverGroup);
+    final LeaseKey leaseKey = new LeaseKey(normGroup, worldId, sectionX, sectionZ);
+    final QuicksilverLshdCodec.LeaseSync lease = this.leases.get(leaseKey);
     if (lease != null && (lease.expiresAtMillis() == 0L || lease.expiresAtMillis() > now)) {
       final String ownerId = lease.ownerShardId();
       if (this.isShardHealthyAndUnsaturated(ownerId)) {
         return Optional.of(this.config.resolveServerName(ownerId));
       }
+      final Optional<String> crowdOffload =
+          this.selectCrowdOffloadShard(leaseKey, lease, preferredLocaleGroup, now);
+      if (crowdOffload.isPresent()) {
+        return Optional.of(this.config.resolveServerName(crowdOffload.get()));
+      }
       final Optional<String> preferred =
-          this.selectPreferredActiveShardId(preferredLocaleGroup, null);
+          this.selectPreferredActiveShardId(preferredLocaleGroup, null, normGroup);
       if (preferred.isPresent()) {
         return Optional.of(this.config.resolveServerName(preferred.get()));
       }
@@ -796,17 +1033,339 @@ public final class QuicksilverShardRouter implements AutoCloseable {
         return Optional.of(this.config.resolveServerName(ownerId));
       }
     }
+    final Optional<String> consolidated =
+        this.selectConsolidatedLowLoadShard(preferredLocaleGroup, normGroup);
+    if (consolidated.isPresent()) {
+      return Optional.of(this.config.resolveServerName(consolidated.get()));
+    }
+    final Optional<String> ehrwPrimary = this.selectPrimaryForUnleasedRegion(
+        worldId,
+        sectionX >> 1,
+        sectionZ >> 1,
+        preferredLocaleGroup,
+        normGroup
+    );
+    if (ehrwPrimary.isPresent()) {
+      return Optional.of(this.config.resolveServerName(ehrwPrimary.get()));
+    }
     final Optional<String> preferred =
-        this.selectPreferredActiveShardId(preferredLocaleGroup, null);
+        this.selectPreferredActiveShardId(preferredLocaleGroup, null, normGroup);
     if (preferred.isPresent()) {
       return Optional.of(this.config.resolveServerName(preferred.get()));
     }
     if (!this.config.defaultShard().isEmpty()
+        && normGroup.equals(this.resolveServerGroupForShard(this.config.defaultShard()))
         && !this.isShardDraining(this.config.defaultShard())
         && !this.isShardSuspect(this.config.defaultShard())) {
       return Optional.of(this.config.resolveServerName(this.config.defaultShard()));
     }
     return Optional.empty();
+  }
+
+  private Optional<String> selectCrowdOffloadShard(
+      final LeaseKey leaseKey,
+      final QuicksilverLshdCodec.LeaseSync lease,
+      final String preferredLocaleGroup,
+      final long now
+  ) {
+    final QuicksilverLshdCodec.CrowdOffloadSync roster = this.crowdOffloadRosters.get(leaseKey);
+    if (roster == null) {
+      return Optional.empty();
+    }
+    if (roster.expiresAtMillis() > 0L && roster.expiresAtMillis() <= now) {
+      this.crowdOffloadRosters.remove(leaseKey, roster);
+      return Optional.empty();
+    }
+    if (!lease.ownerShardId().equals(roster.primaryShardId())
+        || lease.leaseEpoch() != roster.leaseEpoch()) {
+      return Optional.empty();
+    }
+    final String normLocale = normalizeLocale(preferredLocaleGroup);
+    final boolean hasLocalePref = !"global".equals(normLocale);
+    String bestSamePop = null;
+    double bestSamePopHeadroom = Double.NEGATIVE_INFINITY;
+    String bestGlobal = null;
+    double bestGlobalHeadroom = Double.NEGATIVE_INFINITY;
+    for (final String shardId : roster.offloadShardIds()) {
+      if (this.isShardDraining(shardId) || this.isShardSuspect(shardId)) {
+        continue;
+      }
+      final ShardHeartbeatState hbState = this.shardHeartbeats.get(shardId);
+      final int players = hbState != null ? hbState.heartbeat().activePlayers() : 0;
+      if (players >= roster.maxPlayersPerOffload()) {
+        continue;
+      }
+      final double mspt = hbState != null ? hbState.heartbeat().msptMeanMicros() / 1_000.0D : 0.0D;
+      final int weightMilli = hbState != null ? hbState.heartbeat().capacityWeightMilli() : 1_000;
+      final double headroom = ((roster.maxPlayersPerOffload() - players) * (weightMilli / 1_000.0D))
+          - (mspt * 2.0D);
+      final String shardLocale = hbState != null
+          ? normalizeLocale(hbState.heartbeat().localeGroup())
+          : "global";
+      if (hasLocalePref && normLocale.equals(shardLocale) && headroom > bestSamePopHeadroom) {
+        bestSamePopHeadroom = headroom;
+        bestSamePop = shardId;
+      }
+      if (headroom > bestGlobalHeadroom) {
+        bestGlobalHeadroom = headroom;
+        bestGlobal = shardId;
+      }
+    }
+    return Optional.ofNullable(bestSamePop != null ? bestSamePop : bestGlobal);
+  }
+
+  /**
+   * Consolidates unleased login/section routing onto a single unsaturated primary shard when
+   * cluster load is low (at most one active shard has players and it is well below saturation, or
+   * the cluster is idle and {@code defaultShard} is healthy in the preferred locale), preventing
+   * unnecessary cross-shard splits for a single player while idle peers act as warm RAID-1 backups
+   * ({@code goldleaf-ADR-036} §3.1.2).
+   */
+  private Optional<String> selectConsolidatedLowLoadShard(
+      final @Nullable String preferredLocaleGroup,
+      final String requiredServerGroup
+  ) {
+    final String normLocale = normalizeLocale(preferredLocaleGroup);
+    final boolean hasLocalePref = !QuicksilverConfig.DEFAULT_LOCALE_GROUP.equals(normLocale);
+    String singleActiveShard = null;
+    int activeShardsWithPlayers = 0;
+
+    for (final var entry : this.shardHeartbeats.entrySet()) {
+      final QuicksilverLshdCodec.ShardHeartbeatLoad hb = entry.getValue().heartbeat();
+      final String shardId = hb.nodeId();
+      if (!requiredServerGroup.equals(this.resolveServerGroupForShard(shardId))) {
+        continue;
+      }
+      if (hb.isDraining() || this.isShardSuspect(shardId)) {
+        continue;
+      }
+      if (hb.activePlayers() > 0) {
+        activeShardsWithPlayers++;
+        if (activeShardsWithPlayers > 1) {
+          return Optional.empty();
+        }
+        final int cap = Math.max(1, hb.softPlayerCap());
+        final double msptMean = hb.msptMeanMicros() / 1_000.0D;
+        final double msptCeiling = Math.max(1.0D, hb.msptSoftCeilingMicros() / 1_000.0D);
+        final boolean lowLoad = hb.activePlayers() <= Math.max(1, cap / 2)
+            && msptMean < (msptCeiling * 0.75D);
+        final boolean localeMatch = !hasLocalePref
+            || normLocale.equalsIgnoreCase(normalizeLocale(hb.localeGroup()));
+        if (lowLoad && localeMatch) {
+          singleActiveShard = shardId;
+        }
+      }
+    }
+
+    if (activeShardsWithPlayers == 1) {
+      return Optional.ofNullable(singleActiveShard);
+    }
+
+    // Idle cluster (0 active players): consolidate initial login on defaultShard if healthy,
+    // unsaturated, and locale-compatible.
+    final String defaultShard = this.config.defaultShard();
+    if (!defaultShard.isEmpty()
+        && requiredServerGroup.equals(this.resolveServerGroupForShard(defaultShard))
+        && !this.isShardDraining(defaultShard)
+        && !this.isShardSuspect(defaultShard)) {
+      final ShardHeartbeatState hbState = this.shardHeartbeats.get(defaultShard);
+      if (hbState != null && !this.isHeartbeatSaturated(hbState.heartbeat())) {
+        final boolean localeMatch = !hasLocalePref
+            || normLocale.equalsIgnoreCase(normalizeLocale(hbState.heartbeat().localeGroup()));
+        if (localeMatch) {
+          return Optional.of(defaultShard);
+        }
+      }
+    }
+    return Optional.empty();
+  }
+
+  private static String normalizeLocale(final @Nullable String raw) {
+    if (raw == null || raw.isBlank()) {
+      return "global";
+    }
+    return raw.trim().toLowerCase(Locale.ROOT);
+  }
+
+  /**
+   * Computes the deterministic 64-bit unsigned E-HRW hash ({@code goldleaf-ADR-036} A.3.1),
+   * matching GoldLeaf's {@code ShardPlacementPolicy#computeEhrwHash64} byte-for-byte.
+   *
+   * @param worldId Minecraft world ID
+   * @param rx      region or super-region X coordinate
+   * @param rz      region or super-region Z coordinate
+   * @param shardId candidate shard ID
+   * @return unsigned 64-bit hash prefix of SHA-256
+   */
+  public static long computeEhrwHash64(
+      final String worldId,
+      final int rx,
+      final int rz,
+      final String shardId
+  ) {
+    Objects.requireNonNull(worldId, "worldId");
+    Objects.requireNonNull(shardId, "shardId");
+    final byte[] worldBytes = worldId.getBytes(StandardCharsets.UTF_8);
+    final byte[] shardBytes = shardId.getBytes(StandardCharsets.UTF_8);
+    final ByteBuffer input = ByteBuffer.allocate(
+        EHRW_DOMAIN_PREFIX.length + worldBytes.length + 1 + 8 + 1 + shardBytes.length);
+    input.put(EHRW_DOMAIN_PREFIX);
+    input.put(worldBytes);
+    input.put((byte) 0);
+    input.putInt(rx);
+    input.putInt(rz);
+    input.put((byte) 0);
+    input.put(shardBytes);
+    try {
+      final MessageDigest digest = MessageDigest.getInstance("SHA-256");
+      final byte[] hash = digest.digest(input.array());
+      return ((hash[0] & 0xFFL) << 56)
+          | ((hash[1] & 0xFFL) << 48)
+          | ((hash[2] & 0xFFL) << 40)
+          | ((hash[3] & 0xFFL) << 32)
+          | ((hash[4] & 0xFFL) << 24)
+          | ((hash[5] & 0xFFL) << 16)
+          | ((hash[6] & 0xFFL) << 8)
+          | (hash[7] & 0xFFL);
+    } catch (final NoSuchAlgorithmException ex) {
+      throw new IllegalStateException("SHA-256 unavailable in JVM", ex);
+    }
+  }
+
+  /**
+   * Computes the exact {@code goldleaf-ADR-036} A.3.1 E-HRW score {@code -w_s / ln(u)}, matching
+   * GoldLeaf's {@code ShardPlacementPolicy#computeEhrwScore}.
+   *
+   * @param hash64              unsigned 64-bit hash from {@link #computeEhrwHash64}
+   * @param capacityWeightMilli shard weight in milli-units (clamped to {@code [250, 16000]})
+   * @return positive E-HRW score
+   */
+  public static double computeEhrwScore(final long hash64, final int capacityWeightMilli) {
+    final int clamped = capacityWeightMilli <= 0
+        ? 1_000
+        : Math.max(250, Math.min(16_000, capacityWeightMilli));
+    final double weight = clamped / 1_000.0D;
+    final double rawU = ((double) (hash64 >>> 11) + 1.0D) / TWO_POW_53;
+    final double u = Math.min(rawU, MAX_STRICT_UNIT);
+    return -weight / Math.log(u);
+  }
+
+  /**
+   * Resolves primary shard ownership for an unleased {@code .lca} region using the exact
+   * {@code goldleaf-ADR-036} A.3.2 coarse-grid {@code 4x4} super-region E-HRW partitioner
+   * (same-{@code localeGroup} unsaturated -&gt; global unsaturated -&gt; global active).
+   *
+   * @param worldId              Minecraft dimension/world ID
+   * @param regionX              {@code .lca} region X coordinate
+   * @param regionZ              {@code .lca} region Z coordinate
+   * @param preferredLocaleGroup normalized ingress PoP locale group
+   * @return winning active shard ID, if any healthy shards are known
+   */
+  public Optional<String> selectPrimaryForUnleasedRegion(
+      final String worldId,
+      final int regionX,
+      final int regionZ,
+      final @Nullable String preferredLocaleGroup
+  ) {
+    return this.selectPrimaryForUnleasedRegion(
+        worldId, regionX, regionZ, preferredLocaleGroup, QuicksilverConfig.DEFAULT_SERVER_GROUP);
+  }
+
+  /**
+   * Resolves primary shard ownership for an unleased {@code .lca} region strictly within
+   * {@code serverGroup} ({@code goldleaf-ADR-036} A.3.2, §3.10).
+   */
+  public Optional<String> selectPrimaryForUnleasedRegion(
+      final String worldId,
+      final int regionX,
+      final int regionZ,
+      final @Nullable String preferredLocaleGroup,
+      final @Nullable String serverGroup
+  ) {
+    Objects.requireNonNull(worldId, "worldId");
+    final String normGroup = normalizeServerGroup(serverGroup);
+    final Map<String, QuicksilverLshdCodec.ShardMemberRecord> candidates = new LinkedHashMap<>();
+    for (final var entry : this.shardHeartbeats.entrySet()) {
+      final QuicksilverLshdCodec.ShardHeartbeatLoad hb = entry.getValue().heartbeat();
+      if (!normGroup.equals(this.resolveServerGroupForShard(hb.nodeId()))) {
+        continue;
+      }
+      if (hb.isDraining() || this.isShardSuspect(hb.nodeId())) {
+        continue;
+      }
+      candidates.put(hb.nodeId(), new QuicksilverLshdCodec.ShardMemberRecord(
+          hb.nodeId(),
+          hb.localeGroup(),
+          hb.mcHost(),
+          hb.mcPort(),
+          hb.lshdHost(),
+          hb.lshdPort(),
+          hb.capacityWeightMilli(),
+          QuicksilverLshdCodec.MEMBER_STATE_ACTIVE,
+          hb.timestampMillis()
+      ));
+    }
+    for (final var entry : this.shardMembers.entrySet()) {
+      final QuicksilverLshdCodec.ShardMemberRecord rec = entry.getValue();
+      if (rec.state() != QuicksilverLshdCodec.MEMBER_STATE_ACTIVE
+          || this.isShardDraining(rec.nodeId())
+          || this.isShardSuspect(rec.nodeId())) {
+        continue;
+      }
+      candidates.putIfAbsent(rec.nodeId(), rec);
+    }
+    if (candidates.isEmpty()) {
+      return Optional.empty();
+    }
+
+    final String normLocale =
+        (preferredLocaleGroup == null || preferredLocaleGroup.isBlank())
+            ? QuicksilverConfig.DEFAULT_LOCALE_GROUP
+            : preferredLocaleGroup.trim().toLowerCase(Locale.ROOT);
+    final boolean isGlobalLocale = QuicksilverConfig.DEFAULT_LOCALE_GROUP.equals(normLocale);
+
+    final List<QuicksilverLshdCodec.ShardMemberRecord> sameLocaleUnsaturated = new ArrayList<>();
+    final List<QuicksilverLshdCodec.ShardMemberRecord> globalUnsaturated = new ArrayList<>();
+    final List<QuicksilverLshdCodec.ShardMemberRecord> allActive =
+        new ArrayList<>(candidates.values());
+
+    for (final QuicksilverLshdCodec.ShardMemberRecord rec : allActive) {
+      final ShardHeartbeatState hbState = this.shardHeartbeats.get(rec.nodeId());
+      final boolean unsaturated =
+          hbState == null || !this.isHeartbeatSaturated(hbState.heartbeat());
+      if (unsaturated) {
+        globalUnsaturated.add(rec);
+        if (!isGlobalLocale && normLocale.equalsIgnoreCase(rec.localeGroup())) {
+          sameLocaleUnsaturated.add(rec);
+        }
+      }
+    }
+
+    final List<QuicksilverLshdCodec.ShardMemberRecord> pool;
+    if (!sameLocaleUnsaturated.isEmpty()) {
+      pool = sameLocaleUnsaturated;
+    } else if (!globalUnsaturated.isEmpty()) {
+      pool = globalUnsaturated;
+    } else {
+      pool = allActive;
+    }
+
+    final int superX = Math.floorDiv(regionX, SUPER_REGION_SIZE);
+    final int superZ = Math.floorDiv(regionZ, SUPER_REGION_SIZE);
+
+    record RankedShard(String shardId, double score, long hash64) {
+    }
+
+    final List<RankedShard> ranked = new ArrayList<>(pool.size());
+    for (final QuicksilverLshdCodec.ShardMemberRecord rec : pool) {
+      final long h64 = computeEhrwHash64(worldId, superX, superZ, rec.nodeId());
+      final double score = computeEhrwScore(h64, rec.capacityWeightMilli());
+      ranked.add(new RankedShard(rec.nodeId(), score, h64));
+    }
+    ranked.sort(Comparator.comparingDouble(RankedShard::score).reversed()
+        .thenComparing((a, b) -> Long.compareUnsigned(b.hash64(), a.hash64()))
+        .thenComparing(RankedShard::shardId));
+    return ranked.isEmpty() ? Optional.empty() : Optional.of(ranked.get(0).shardId());
   }
 
   private boolean isShardHealthyAndUnsaturated(final String shardId) {
@@ -829,7 +1388,8 @@ public final class QuicksilverShardRouter implements AutoCloseable {
 
   private Optional<String> selectPreferredActiveShardId(
       final @Nullable String preferredLocaleGroup,
-      final @Nullable String excludedShardId
+      final @Nullable String excludedShardId,
+      final String requiredServerGroup
   ) {
     final String normalizedLocale =
         (preferredLocaleGroup == null || preferredLocaleGroup.isBlank())
@@ -839,38 +1399,43 @@ public final class QuicksilverShardRouter implements AutoCloseable {
 
     // Tier 1: matching localeGroup & unsaturated
     if (filterByLocale) {
-      final Optional<String> tier1 =
-          this.selectBestShardId(normalizedLocale, true, excludedShardId);
+      final Optional<String> tier1 = this.selectBestShardId(
+          normalizedLocale, true, excludedShardId, requiredServerGroup);
       if (tier1.isPresent()) {
         return tier1;
       }
     }
     // Tier 2: global unsaturated
-    final Optional<String> tier2 = this.selectBestShardId(null, true, excludedShardId);
+    final Optional<String> tier2 =
+        this.selectBestShardId(null, true, excludedShardId, requiredServerGroup);
     if (tier2.isPresent()) {
       return tier2;
     }
     // Tier 3: matching localeGroup (even if saturated)
     if (filterByLocale) {
-      final Optional<String> tier3 =
-          this.selectBestShardId(normalizedLocale, false, excludedShardId);
+      final Optional<String> tier3 = this.selectBestShardId(
+          normalizedLocale, false, excludedShardId, requiredServerGroup);
       if (tier3.isPresent()) {
         return tier3;
       }
     }
     // Tier 4: global lowest composite load
-    return this.selectBestShardId(null, false, excludedShardId);
+    return this.selectBestShardId(null, false, excludedShardId, requiredServerGroup);
   }
 
   private Optional<String> selectBestShardId(
       final @Nullable String requiredLocale,
       final boolean requireUnsaturated,
-      final @Nullable String excludedShardId
+      final @Nullable String excludedShardId,
+      final String requiredServerGroup
   ) {
     String bestShardId = null;
     double bestScore = Double.POSITIVE_INFINITY;
     for (final var entry : this.shardHeartbeats.entrySet()) {
       final QuicksilverLshdCodec.ShardHeartbeatLoad hb = entry.getValue().heartbeat();
+      if (!requiredServerGroup.equals(this.resolveServerGroupForShard(hb.nodeId()))) {
+        continue;
+      }
       if (excludedShardId != null && excludedShardId.equals(hb.nodeId())) {
         continue;
       }
@@ -905,6 +1470,19 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   public boolean onPlayerHandoff(final QuicksilverLshdCodec.PlayerHandoff handoff) {
     Objects.requireNonNull(handoff, "handoff");
     if (handoff.sourceShardId().equals(handoff.targetShardId())) {
+      return false;
+    }
+    final String sourceGroup = this.resolveServerGroupForShard(handoff.sourceShardId());
+    final String targetGroup = this.resolveServerGroupForShard(handoff.targetShardId());
+    if (!sourceGroup.equals(targetGroup)) {
+      LOGGER.warn(
+          "[Quicksilver S-004] Rejected cross-realm 0x14 handoff for {} from '{}' ({}) to '{}' ({})",
+          handoff.playerId(),
+          handoff.sourceShardId(),
+          sourceGroup,
+          handoff.targetShardId(),
+          targetGroup
+      );
       return false;
     }
     if (this.isShardDraining(handoff.targetShardId())
@@ -978,6 +1556,9 @@ public final class QuicksilverShardRouter implements AutoCloseable {
           this.chunkFanOutStore.totalReleases()
       );
       this.chunkFanOutStore.close();
+    }
+    if (this.globalTabListManager != null) {
+      this.globalTabListManager.clear();
     }
     this.inFlightHandoffs.clear();
   }

@@ -19,6 +19,7 @@ package com.velocitypowered.proxy.connection.registry;
 
 import com.google.common.base.Preconditions;
 import com.velocitypowered.api.network.ProtocolVersion;
+import java.util.Objects;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
@@ -65,5 +66,34 @@ public final class DimensionInfo {
 
   public String getRegistryIdentifier() {
     return registryIdentifier;
+  }
+
+  @Override
+  public boolean equals(final @Nullable Object o) {
+    if (this == o) {
+      return true;
+    }
+    if (!(o instanceof DimensionInfo that)) {
+      return false;
+    }
+    return isFlat == that.isFlat
+        && isDebugType == that.isDebugType
+        && Objects.equals(registryIdentifier, that.registryIdentifier)
+        && Objects.equals(levelName, that.levelName);
+  }
+
+  @Override
+  public int hashCode() {
+    return Objects.hash(registryIdentifier, levelName, isFlat, isDebugType);
+  }
+
+  @Override
+  public String toString() {
+    return "DimensionInfo{"
+        + "registryIdentifier='" + registryIdentifier + '\''
+        + ", levelName='" + levelName + '\''
+        + ", isFlat=" + isFlat
+        + ", isDebugType=" + isDebugType
+        + '}';
   }
 }

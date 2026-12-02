@@ -118,10 +118,20 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
 
   private static final Logger logger = LogManager.getLogger(ClientPlaySessionHandler.class);
 
+  private static final int PACKET_ID_REMOVE_ENTITIES_26_3 = 0x4E;
+  private static final int MAX_TRACKED_NON_PLAYER_ENTITIES = 8_192;
+
   private final ConnectedPlayer player;
   private boolean spawned = false;
+  private boolean awaitingLevelChunksLoadStart = false;
+  private int lastSentChunkCacheRadius = Integer.MIN_VALUE;
+  private int lastSentSimulationDistance = Integer.MIN_VALUE;
+  private int lastSentChunkCenterX = Integer.MIN_VALUE;
+  private int lastSentChunkCenterZ = Integer.MIN_VALUE;
   private int lastDimension = Integer.MIN_VALUE;
   private @Nullable DimensionInfo lastDimensionInfo;
+  private final java.util.Set<Integer> trackedNonPlayerEntities =
+      java.util.concurrent.ConcurrentHashMap.newKeySet();
   private final List<UUID> serverBossBars = new ArrayList<>();
   private final Queue<PluginMessagePacket> loginPluginMessages = new ConcurrentLinkedQueue<>();
   private final AtomicLong loginPluginMessagesBytes = new AtomicLong();
@@ -565,6 +575,7 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
 
   @Override
   public void disconnected() {
+    this.trackedNonPlayerEntities.clear();
     player.teardown();
   }
 
@@ -623,6 +634,7 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
 
       // Config state clears everything in the client. No need to clear later.
       spawned = false;
+      resetClientChunkViewState();
       releaseQuicksilverFanOutChunks();
       player.clearPlayerListHeaderAndFooterSilent();
       player.getTabList().clearAllSilent();
@@ -649,6 +661,8 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
     final MinecraftConnection serverMc = destination.ensureConnected();
     this.lastDimension = joinGame.getDimension();
     this.lastDimensionInfo = joinGame.getDimensionInfo();
+    this.awaitingLevelChunksLoadStart = true;
+    resetClientChunkViewState();
 
     if (!spawned) {
       // The player wasn't spawned in yet, so we don't need to do anything special. Just send
@@ -745,11 +759,23 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
     this.lastDimensionInfo = joinGame.getDimensionInfo();
 
     if (dimensionChanged) {
+      this.awaitingLevelChunksLoadStart = true;
+      resetClientChunkViewState();
+      this.trackedNonPlayerEntities.clear();
       releaseQuicksilverFanOutChunks();
       final RespawnPacket respawn = RespawnPacket.fromJoinGame(joinGame);
       // Preserve client attributes and metadata (0x01 | 0x02) across seamless dimension change.
       respawn.setDataToKeep((byte) 0x03);
       player.getConnection().delayedWrite(respawn);
+    } else {
+      final dev.leafcraft.quicksilver.QuicksilverShardRouter qsRouter =
+          server.getQuicksilverShardRouter();
+      final dev.leafcraft.quicksilver.QuicksilverChunkFanOutStore fanOut =
+          qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+      if (fanOut != null) {
+        fanOut.armSeamlessOverlapSuppression(player.getUniqueId());
+      }
+      drainAndFlushStaleNonPlayerEntities(player.getConnection());
     }
 
     // Tell the target shard about the proxy's and client's plugin message channels.
@@ -776,13 +802,192 @@ public class ClientPlaySessionHandler implements MinecraftSessionHandler {
   /**
    * Returns the player's current dimension registry identifier if known.
    *
+   * <p>On Minecraft 1.20.5+ (including 26.3), {@link DimensionInfo#getRegistryIdentifier()} is
+   * empty because the dimension type is encoded as a registry VarInt, while
+   * {@link DimensionInfo#getLevelName()} carries the world identifier (e.g.
+   * {@code minecraft:overworld}). Prefer the non-blank level name first so chunk fan-out
+   * tracking matches backend world identifiers.</p>
+   *
    * @return current dimension identifier or {@code null}
    */
   public @Nullable String getCurrentDimensionId() {
-    if (this.lastDimensionInfo != null && this.lastDimensionInfo.getRegistryIdentifier() != null) {
-      return this.lastDimensionInfo.getRegistryIdentifier();
+    if (this.lastDimensionInfo != null) {
+      final String levelName = this.lastDimensionInfo.getLevelName();
+      if (levelName != null && !levelName.isBlank()) {
+        return levelName;
+      }
+      final String registryId = this.lastDimensionInfo.getRegistryIdentifier();
+      if (registryId != null && !registryId.isBlank()) {
+        return registryId;
+      }
     }
     return null;
+  }
+
+  /**
+   * Updates the tracked dimension state when the backend sends a {@code RespawnPacket} or
+   * reconfigured {@code JoinGamePacket}.
+   *
+   * @param dimension     dimension numeric ID
+   * @param dimensionInfo decoded dimension metadata
+   */
+  public void updateDimensionInfo(
+      final int dimension,
+      final @Nullable DimensionInfo dimensionInfo
+  ) {
+    this.lastDimension = dimension;
+    if (dimensionInfo != null) {
+      this.lastDimensionInfo = dimensionInfo;
+    }
+  }
+
+  /**
+   * Returns {@code true} when the client has received a {@code JoinGame} or {@code Respawn} packet
+   * that opened {@code ReceivingLevelScreen} and has not yet been forwarded
+   * {@code LEVEL_CHUNKS_LOAD_START} (game event 13).
+   *
+   * @return whether the client is still waiting for {@code LEVEL_CHUNKS_LOAD_START}
+   */
+  public boolean isAwaitingLevelChunksLoadStart() {
+    return this.awaitingLevelChunksLoadStart;
+  }
+
+  /**
+   * Marks the client as awaiting {@code LEVEL_CHUNKS_LOAD_START} after forwarding a
+   * {@code JoinGame} or {@code Respawn} packet.
+   */
+  public void markAwaitingLevelChunksLoadStart() {
+    this.awaitingLevelChunksLoadStart = true;
+  }
+
+  /**
+   * Clears the awaiting flag once {@code LEVEL_CHUNKS_LOAD_START} has been forwarded to the client.
+   */
+  public void onLevelChunksLoadStartForwarded() {
+    this.awaitingLevelChunksLoadStart = false;
+  }
+
+  /**
+   * Resets tracked client chunk-view state after a full join, config switch, or dimension change.
+   */
+  public void resetClientChunkViewState() {
+    this.lastSentChunkCacheRadius = Integer.MIN_VALUE;
+    this.lastSentSimulationDistance = Integer.MIN_VALUE;
+    this.lastSentChunkCenterX = Integer.MIN_VALUE;
+    this.lastSentChunkCenterZ = Integer.MIN_VALUE;
+  }
+
+  /**
+   * Returns {@code true} and records {@code radius} when the backend's
+   * {@code SetChunkCacheRadius} value differs from the last value forwarded to the client.
+   *
+   * @param radius backend chunk cache radius
+   * @return {@code true} to forward, {@code false} to suppress as redundant
+   */
+  public boolean shouldForwardChunkCacheRadius(final int radius) {
+    if (this.lastSentChunkCacheRadius == radius) {
+      return false;
+    }
+    this.lastSentChunkCacheRadius = radius;
+    return true;
+  }
+
+  /**
+   * Returns the last chunk cache radius forwarded to the client, or {@code -1} if not yet sent.
+   *
+   * @return last chunk cache radius or {@code -1}
+   */
+  public int getLastSentChunkCacheRadius() {
+    return this.lastSentChunkCacheRadius == Integer.MIN_VALUE ? -1 : this.lastSentChunkCacheRadius;
+  }
+
+  /**
+   * Returns {@code true} and records {@code distance} when the backend's
+   * {@code SetSimulationDistance} value differs from the last value forwarded to the client.
+   *
+   * @param distance backend simulation distance
+   * @return {@code true} to forward, {@code false} to suppress as redundant
+   */
+  public boolean shouldForwardSimulationDistance(final int distance) {
+    if (this.lastSentSimulationDistance == distance) {
+      return false;
+    }
+    this.lastSentSimulationDistance = distance;
+    return true;
+  }
+
+  /**
+   * Returns {@code true} and records {@code (chunkX, chunkZ)} when the backend's
+   * {@code SetChunkCacheCenter} differs from the last center forwarded to the client.
+   *
+   * @param chunkX chunk X coordinate
+   * @param chunkZ chunk Z coordinate
+   * @return {@code true} to forward, {@code false} to suppress as redundant
+   */
+  public boolean shouldForwardChunkCacheCenter(final int chunkX, final int chunkZ) {
+    if (this.lastSentChunkCenterX == chunkX && this.lastSentChunkCenterZ == chunkZ) {
+      return false;
+    }
+    this.lastSentChunkCenterX = chunkX;
+    this.lastSentChunkCenterZ = chunkZ;
+    return true;
+  }
+
+  /**
+   * Records a non-player entity ID spawned by the current backend shard so it can be cleanly
+   * removed on a seamless shard swap without leaving frozen ghost entities ({@code S-002}).
+   *
+   * @param entityId backend entity ID
+   */
+  public void trackSpawnedNonPlayerEntity(final int entityId) {
+    if (entityId > 0 && this.trackedNonPlayerEntities.size() < MAX_TRACKED_NON_PLAYER_ENTITIES) {
+      this.trackedNonPlayerEntities.add(entityId);
+    }
+  }
+
+  /**
+   * Removes an entity ID from the stale-entity cleanup set once the backend despawns it.
+   *
+   * @param entityId backend entity ID
+   */
+  public void untrackNonPlayerEntity(final int entityId) {
+    this.trackedNonPlayerEntities.remove(entityId);
+  }
+
+  /**
+   * Encodes a batched MC 26.3 {@code ClientboundRemoveEntitiesPacket} ({@code 0x4E}) for all
+   * tracked non-player entities from the previous shard and clears the tracking set.
+   *
+   * @param entityIds entity IDs to remove
+   * @return encoded packet buffer, or {@code null} if {@code entityIds} is empty
+   */
+  public static @Nullable ByteBuf encodeRemoveEntities26_3(final Collection<Integer> entityIds) {
+    if (entityIds == null || entityIds.isEmpty()) {
+      return null;
+    }
+    final ByteBuf buf = io.netty.buffer.Unpooled.buffer(8 + entityIds.size() * 3);
+    com.velocitypowered.proxy.protocol.ProtocolUtils.writeVarInt(
+        buf, PACKET_ID_REMOVE_ENTITIES_26_3);
+    com.velocitypowered.proxy.protocol.ProtocolUtils.writeVarInt(buf, entityIds.size());
+    for (final int id : entityIds) {
+      com.velocitypowered.proxy.protocol.ProtocolUtils.writeVarInt(buf, id);
+    }
+    return buf;
+  }
+
+  private void drainAndFlushStaleNonPlayerEntities(final MinecraftConnection clientConn) {
+    if (this.trackedNonPlayerEntities.isEmpty()) {
+      return;
+    }
+    final List<Integer> stale = new ArrayList<>(this.trackedNonPlayerEntities);
+    this.trackedNonPlayerEntities.clear();
+    if (!clientConn.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_26_3)) {
+      return;
+    }
+    final ByteBuf removePkt = encodeRemoveEntities26_3(stale);
+    if (removePkt != null) {
+      clientConn.delayedWrite(removePkt);
+    }
   }
 
   private void releaseQuicksilverFanOutChunks() {

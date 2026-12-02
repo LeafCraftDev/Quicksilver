@@ -73,20 +73,27 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
   public record AcquireResult(boolean alreadyHeldByPlayer, @Nullable ByteBuf sharedSlice) {
   }
 
+  private record HeldChunk(ChunkContentKey key, long wireHash) {
+  }
+
   private static final class SharedChunkEntry {
     final ByteBuf sharedPayload;
+    final long wireHash;
     int viewerCount;
 
-    SharedChunkEntry(final ByteBuf sharedPayload) {
+    SharedChunkEntry(final ByteBuf sharedPayload, final long wireHash) {
       this.sharedPayload = sharedPayload;
+      this.wireHash = wireHash;
       this.viewerCount = 1;
     }
   }
 
   private final ConcurrentHashMap<ChunkContentKey, SharedChunkEntry> sharedChunks =
       new ConcurrentHashMap<>();
-  private final ConcurrentHashMap<UUID, ConcurrentHashMap<ChunkCoord, ChunkContentKey>>
+  private final ConcurrentHashMap<UUID, ConcurrentHashMap<ChunkCoord, HeldChunk>>
       playerHeldChunks = new ConcurrentHashMap<>();
+  private final ConcurrentHashMap<UUID, java.util.Set<ChunkCoord>>
+      pendingSeamlessOverlapCoords = new ConcurrentHashMap<>();
   private final AtomicBoolean closed = new AtomicBoolean(false);
 
   private final LongAdder fanOutDedupHits = new LongAdder();
@@ -153,17 +160,51 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
       final ChunkContentKey key,
       final @Nullable ByteBuf incomingPayload
   ) {
+    return acquireOrReuse(playerId, key, incomingPayload, false);
+  }
+
+  /**
+   * Acquires or reuses a viewer-reference-counted shared chunk payload for {@code playerId},
+   * optionally suppressing resends for any {@link ChunkCoord} already held by the player during
+   * a seamless cross-shard handoff window ({@code goldleaf-ADR-036}).
+   *
+   * @param playerId              viewer player UUID
+   * @param key                   content-addressed chunk key
+   * @param incomingPayload       full chunk packet payload, or {@code null} for digest lookup
+   * @param suppressExistingCoord when {@code true}, suppresses re-sending a chunk whose
+   *                              {@link ChunkCoord} is already held by {@code playerId} even if
+   *                              cross-shard palette ordering differs in raw wire bytes
+   * @return acquire result; {@code sharedSlice} is owned by the caller when non-null
+   */
+  public AcquireResult acquireOrReuse(
+      final UUID playerId,
+      final ChunkContentKey key,
+      final @Nullable ByteBuf incomingPayload,
+      final boolean suppressExistingCoord
+  ) {
     Objects.requireNonNull(playerId, "playerId");
     Objects.requireNonNull(key, "key");
     if (this.closed.get()) {
       return new AcquireResult(false, incomingPayload != null ? incomingPayload.retainedSlice() : null);
     }
 
-    final ConcurrentHashMap<ChunkCoord, ChunkContentKey> heldMap =
+    final ConcurrentHashMap<ChunkCoord, HeldChunk> heldMap =
         this.playerHeldChunks.computeIfAbsent(playerId, ignored -> new ConcurrentHashMap<>());
     final ChunkCoord coord = key.coord();
-    final ChunkContentKey existingForPlayer = heldMap.get(coord);
-    if (key.equals(existingForPlayer)) {
+    final HeldChunk existingForPlayer = heldMap.get(coord);
+    final java.util.Set<ChunkCoord> pendingOverlap = this.pendingSeamlessOverlapCoords.get(playerId);
+    final boolean oneShotOverlapMatch = pendingOverlap != null && pendingOverlap.remove(coord);
+    if ((suppressExistingCoord || oneShotOverlapMatch) && existingForPlayer != null) {
+      this.viewStitchSkips.increment();
+      if (incomingPayload == null) {
+        this.digestRefHits.increment();
+      }
+      return new AcquireResult(true, null);
+    }
+    final long incomingWireHash = incomingPayload != null ? computeBufHash64(incomingPayload) : 0L;
+    if (existingForPlayer != null
+        && (key.equals(existingForPlayer.key())
+            || (incomingPayload != null && existingForPlayer.wireHash() == incomingWireHash))) {
       this.viewStitchSkips.increment();
       if (incomingPayload == null) {
         this.digestRefHits.increment();
@@ -172,11 +213,18 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
     }
 
     final ByteBuf[] sliceOut = new ByteBuf[1];
+    final long[] resolvedWireHash = new long[1];
     final boolean[] hitExisting = new boolean[1];
+    final boolean[] wireMatchedPlayer = new boolean[1];
     this.sharedChunks.compute(key, (ignored, entry) -> {
       if (entry != null) {
+        if (existingForPlayer != null && existingForPlayer.wireHash() == entry.wireHash) {
+          wireMatchedPlayer[0] = true;
+          return entry;
+        }
         entry.viewerCount++;
         hitExisting[0] = true;
+        resolvedWireHash[0] = entry.wireHash;
         sliceOut[0] = entry.sharedPayload.retainedSlice();
         return entry;
       }
@@ -184,10 +232,19 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
         return null;
       }
       final ByteBuf stored = incomingPayload.retainedSlice();
-      final SharedChunkEntry created = new SharedChunkEntry(stored);
+      final SharedChunkEntry created = new SharedChunkEntry(stored, incomingWireHash);
+      resolvedWireHash[0] = incomingWireHash;
       sliceOut[0] = stored.retainedSlice();
       return created;
     });
+
+    if (wireMatchedPlayer[0]) {
+      this.viewStitchSkips.increment();
+      if (incomingPayload == null) {
+        this.digestRefHits.increment();
+      }
+      return new AcquireResult(true, null);
+    }
 
     if (sliceOut[0] == null) {
       if (incomingPayload == null) {
@@ -196,9 +253,9 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
       return new AcquireResult(false, null);
     }
 
-    final ChunkContentKey replaced = heldMap.put(coord, key);
-    if (replaced != null && !replaced.equals(key)) {
-      decrementAndReleaseIfZero(replaced);
+    final HeldChunk replaced = heldMap.put(coord, new HeldChunk(key, resolvedWireHash[0]));
+    if (replaced != null && !replaced.key().equals(key)) {
+      decrementAndReleaseIfZero(replaced.key());
     }
     this.totalAcquires.increment();
     if (hitExisting[0]) {
@@ -220,8 +277,9 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
   public boolean hasPlayerChunk(final UUID playerId, final ChunkContentKey key) {
     Objects.requireNonNull(playerId, "playerId");
     Objects.requireNonNull(key, "key");
-    final ConcurrentHashMap<ChunkCoord, ChunkContentKey> heldMap = this.playerHeldChunks.get(playerId);
-    return heldMap != null && key.equals(heldMap.get(key.coord()));
+    final ConcurrentHashMap<ChunkCoord, HeldChunk> heldMap = this.playerHeldChunks.get(playerId);
+    final HeldChunk held = heldMap != null ? heldMap.get(key.coord()) : null;
+    return held != null && key.equals(held.key());
   }
 
   /**
@@ -242,19 +300,111 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
   ) {
     Objects.requireNonNull(playerId, "playerId");
     Objects.requireNonNull(worldId, "worldId");
-    final ConcurrentHashMap<ChunkCoord, ChunkContentKey> heldMap = this.playerHeldChunks.get(playerId);
+    final ChunkCoord coord = new ChunkCoord(worldId, chunkX, chunkZ);
+    final java.util.Set<ChunkCoord> pendingOverlap =
+        this.pendingSeamlessOverlapCoords.get(playerId);
+    if (pendingOverlap != null) {
+      pendingOverlap.remove(coord);
+      if (pendingOverlap.isEmpty()) {
+        this.pendingSeamlessOverlapCoords.remove(playerId, pendingOverlap);
+      }
+    }
+    final ConcurrentHashMap<ChunkCoord, HeldChunk> heldMap = this.playerHeldChunks.get(playerId);
     if (heldMap == null) {
       return false;
     }
-    final ChunkContentKey removedKey = heldMap.remove(new ChunkCoord(worldId, chunkX, chunkZ));
-    if (removedKey == null) {
+    final HeldChunk removed = heldMap.remove(coord);
+    if (removed == null) {
       return false;
     }
     if (heldMap.isEmpty()) {
       this.playerHeldChunks.remove(playerId, heldMap);
     }
-    decrementAndReleaseIfZero(removedKey);
+    decrementAndReleaseIfZero(removed.key());
     return true;
+  }
+
+  /**
+   * Evicts any tracked chunks for {@code playerId} in {@code worldId} whose Chebyshev distance
+   * from {@code (centerX, centerZ)} exceeds {@code maxChebyshevDistance}, mirroring the Minecraft
+   * client's circular {@code ClientChunkCache} eviction when {@code SetChunkCacheCenter} moves.
+   *
+   * <p>Prevents chunks left over from a previous shard (that the new shard never sent a
+   * {@code ForgetLevelChunk} for) from lingering in {@code playerHeldChunks} or
+   * {@code pendingSeamlessOverlapCoords} and later suppressing genuine reloads ({@code S-002}).</p>
+   *
+   * @param playerId             player UUID
+   * @param worldId              world/dimension identifier
+   * @param centerX              new chunk cache center X
+   * @param centerZ              new chunk cache center Z
+   * @param maxChebyshevDistance maximum retained Chebyshev chunk distance (e.g. {@code radius + 1})
+   * @return number of chunks evicted from {@code playerHeldChunks}
+   */
+  public int evictOutsideView(
+      final UUID playerId,
+      final String worldId,
+      final int centerX,
+      final int centerZ,
+      final int maxChebyshevDistance
+  ) {
+    Objects.requireNonNull(playerId, "playerId");
+    Objects.requireNonNull(worldId, "worldId");
+    if (maxChebyshevDistance < 0) {
+      return 0;
+    }
+    final java.util.Set<ChunkCoord> pendingOverlap =
+        this.pendingSeamlessOverlapCoords.get(playerId);
+    if (pendingOverlap != null) {
+      pendingOverlap.removeIf(coord -> worldId.equals(coord.worldId())
+          && Math.max(Math.abs(coord.chunkX() - centerX),
+              Math.abs(coord.chunkZ() - centerZ)) > maxChebyshevDistance);
+      if (pendingOverlap.isEmpty()) {
+        this.pendingSeamlessOverlapCoords.remove(playerId, pendingOverlap);
+      }
+    }
+    final ConcurrentHashMap<ChunkCoord, HeldChunk> heldMap = this.playerHeldChunks.get(playerId);
+    if (heldMap == null || heldMap.isEmpty()) {
+      return 0;
+    }
+    int evicted = 0;
+    for (final ChunkCoord coord : java.util.List.copyOf(heldMap.keySet())) {
+      if (!worldId.equals(coord.worldId())) {
+        continue;
+      }
+      if (Math.max(Math.abs(coord.chunkX() - centerX),
+          Math.abs(coord.chunkZ() - centerZ)) > maxChebyshevDistance) {
+        final HeldChunk removed = heldMap.remove(coord);
+        if (removed != null) {
+          decrementAndReleaseIfZero(removed.key());
+          evicted++;
+        }
+      }
+    }
+    if (heldMap.isEmpty()) {
+      this.playerHeldChunks.remove(playerId, heldMap);
+    }
+    return evicted;
+  }
+
+  /**
+   * Captures a one-shot snapshot of every {@link ChunkCoord} currently held by {@code playerId}
+   * right before a same-dimension seamless shard swap so the target shard's initial view-distance
+   * stream suppresses already-held overlap chunks regardless of backend chunk-load latency.
+   *
+   * @param playerId player UUID
+   * @return number of overlap chunk coordinates armed for one-shot suppression
+   */
+  public int armSeamlessOverlapSuppression(final UUID playerId) {
+    Objects.requireNonNull(playerId, "playerId");
+    final ConcurrentHashMap<ChunkCoord, HeldChunk> heldMap = this.playerHeldChunks.get(playerId);
+    if (heldMap == null || heldMap.isEmpty()) {
+      this.pendingSeamlessOverlapCoords.remove(playerId);
+      return 0;
+    }
+    final java.util.Set<ChunkCoord> snapshot = ConcurrentHashMap.newKeySet(heldMap.size());
+    snapshot.addAll(heldMap.keySet());
+    this.pendingSeamlessOverlapCoords.put(playerId, snapshot);
+    return snapshot.size();
   }
 
   /**
@@ -266,14 +416,15 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
    */
   public int releaseAllForPlayer(final UUID playerId) {
     Objects.requireNonNull(playerId, "playerId");
-    final ConcurrentHashMap<ChunkCoord, ChunkContentKey> heldMap =
+    this.pendingSeamlessOverlapCoords.remove(playerId);
+    final ConcurrentHashMap<ChunkCoord, HeldChunk> heldMap =
         this.playerHeldChunks.remove(playerId);
     if (heldMap == null || heldMap.isEmpty()) {
       return 0;
     }
     int count = 0;
-    for (final ChunkContentKey key : heldMap.values()) {
-      decrementAndReleaseIfZero(key);
+    for (final HeldChunk held : heldMap.values()) {
+      decrementAndReleaseIfZero(held.key());
       count++;
     }
     heldMap.clear();
@@ -329,6 +480,7 @@ public final class QuicksilverChunkFanOutStore implements AutoCloseable {
     if (!this.closed.compareAndSet(false, true)) {
       return;
     }
+    this.pendingSeamlessOverlapCoords.clear();
     for (final UUID playerId : this.playerHeldChunks.keySet()) {
       releaseAllForPlayer(playerId);
     }

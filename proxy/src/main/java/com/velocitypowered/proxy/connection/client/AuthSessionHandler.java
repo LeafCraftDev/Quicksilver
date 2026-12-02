@@ -261,6 +261,18 @@ public class AuthSessionHandler implements MinecraftSessionHandler {
 
   private CompletableFuture<Void> connectToInitialServer(ConnectedPlayer player) {
     Optional<RegisteredServer> initialFromConfig = player.getNextServerToTry();
+    final dev.leafcraft.quicksilver.QuicksilverShardRouter qsRouter =
+        server.getQuicksilverShardRouter();
+    if (qsRouter != null) {
+      final Optional<String> routedName =
+          qsRouter.resolveServerForSection("minecraft:overworld", 0, 0);
+      if (routedName.isPresent()) {
+        final Optional<RegisteredServer> routed = server.getServer(routedName.get());
+        if (routed.isPresent()) {
+          initialFromConfig = routed;
+        }
+      }
+    }
     PlayerChooseInitialServerEvent event =
         new PlayerChooseInitialServerEvent(player, initialFromConfig.orElse(null));
 

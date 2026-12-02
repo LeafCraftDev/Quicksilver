@@ -57,10 +57,13 @@ public record QuicksilverConfig(
     int softPlayerCap,
     double msptSoftCeiling,
     long membershipGossipIntervalMs,
-    long shardEvictTimeoutMs
+    long shardEvictTimeoutMs,
+    boolean globalTabListEnabled,
+    Map<String, String> shardToServerGroup
 ) {
 
   public static final String DEFAULT_FILE_NAME = "quicksilver.toml";
+  public static final String DEFAULT_SERVER_GROUP = "default";
   public static final String DEFAULT_BIND_HOST = "0.0.0.0";
   public static final int DEFAULT_BIND_PORT = 25585;
   public static final long DEFAULT_HANDOFF_COOLDOWN_MS = 1_500L;
@@ -149,6 +152,69 @@ public record QuicksilverConfig(
           "quicksilver.shard-evict-timeout-ms (" + shardEvictTimeoutMs
               + ") must be > membership-gossip-interval-ms (" + membershipGossipIntervalMs + ")");
     }
+    final Map<String, String> normalizedGroups = new LinkedHashMap<>();
+    if (shardToServerGroup != null) {
+      for (final Map.Entry<String, String> entry : shardToServerGroup.entrySet()) {
+        final String shardId = entry.getKey() == null ? "" : entry.getKey().trim();
+        final String group = entry.getValue() == null ? "" : entry.getValue().trim().toLowerCase(Locale.ROOT);
+        if (shardId.isEmpty() || group.isEmpty() || group.length() > 32) {
+          throw new IllegalArgumentException(
+              "quicksilver.shard-to-server-group entries must have non-blank shardId and group (<= 32 chars)");
+        }
+        normalizedGroups.put(shardId, group);
+      }
+    }
+    shardToServerGroup = Collections.unmodifiableMap(normalizedGroups);
+  }
+
+  /**
+   * Backward-compatible constructor defaulting {@code globalTabListEnabled} to {@code true} and
+   * {@code shardToServerGroup} to empty.
+   */
+  public QuicksilverConfig(
+      final boolean enabled,
+      final String bindHost,
+      final int bindPort,
+      final long handoffCooldownMs,
+      final long gateTimeoutMs,
+      final boolean fallbackToStandardOnMismatch,
+      final String defaultShard,
+      final Map<String, String> shardToServer,
+      final boolean chunkFanoutDedupEnabled,
+      final String clusterSecret,
+      final long clockSkewMaxMs,
+      final String proxyId,
+      final String localeGroup,
+      final String publicAddress,
+      final List<String> peerProxies,
+      final int softPlayerCap,
+      final double msptSoftCeiling,
+      final long membershipGossipIntervalMs,
+      final long shardEvictTimeoutMs
+  ) {
+    this(
+        enabled,
+        bindHost,
+        bindPort,
+        handoffCooldownMs,
+        gateTimeoutMs,
+        fallbackToStandardOnMismatch,
+        defaultShard,
+        shardToServer,
+        chunkFanoutDedupEnabled,
+        clusterSecret,
+        clockSkewMaxMs,
+        proxyId,
+        localeGroup,
+        publicAddress,
+        peerProxies,
+        softPlayerCap,
+        msptSoftCeiling,
+        membershipGossipIntervalMs,
+        shardEvictTimeoutMs,
+        true,
+        Map.of()
+    );
   }
 
   /**
@@ -279,6 +345,18 @@ public record QuicksilverConfig(
   }
 
   /**
+   * Resolves the configured realm / server group for {@code shardId}, defaulting to
+   * {@link #DEFAULT_SERVER_GROUP}.
+   *
+   * @param shardId GoldLeaf shard identifier
+   * @return normalized lowercase server group
+   */
+  public String resolveServerGroup(final String shardId) {
+    Objects.requireNonNull(shardId, "shardId");
+    return this.shardToServerGroup.getOrDefault(shardId, DEFAULT_SERVER_GROUP);
+  }
+
+  /**
    * Loads {@code quicksilver.toml} from {@code path}, creating a commented default file (with
    * {@code enabled = false}) if it does not yet exist.
    *
@@ -329,6 +407,8 @@ public record QuicksilverConfig(
           "membership-gossip-interval-ms", DEFAULT_MEMBERSHIP_GOSSIP_INTERVAL_MS);
       final Number evictTimeoutNum =
           fileConfig.getOrElse("shard-evict-timeout-ms", DEFAULT_SHARD_EVICT_TIMEOUT_MS);
+      final boolean globalTabListEnabled =
+          fileConfig.getOrElse("global-tab-list-enabled", true);
 
       final Map<String, String> mapping = new LinkedHashMap<>();
       final Object rawMap = fileConfig.get("shard-to-server");
@@ -336,6 +416,14 @@ public record QuicksilverConfig(
         for (final CommentedConfig.Entry entry : subConfig.entrySet()) {
           final Object val = entry.getValue();
           mapping.put(entry.getKey(), val == null ? "" : String.valueOf(val));
+        }
+      }
+      final Map<String, String> groupMapping = new LinkedHashMap<>();
+      final Object rawGroupMap = fileConfig.get("shard-to-server-group");
+      if (rawGroupMap instanceof CommentedConfig subGroupConfig) {
+        for (final CommentedConfig.Entry entry : subGroupConfig.entrySet()) {
+          final Object val = entry.getValue();
+          groupMapping.put(entry.getKey(), val == null ? "" : String.valueOf(val));
         }
       }
       return new QuicksilverConfig(
@@ -357,7 +445,9 @@ public record QuicksilverConfig(
           softPlayerCapNum.intValue(),
           msptSoftCeilingNum.doubleValue(),
           gossipIntervalNum.longValue(),
-          evictTimeoutNum.longValue()
+          evictTimeoutNum.longValue(),
+          globalTabListEnabled,
+          groupMapping
       );
     }
   }
@@ -384,10 +474,15 @@ public record QuicksilverConfig(
         clock-skew-max-ms = 30000
         membership-gossip-interval-ms = 2000
         shard-evict-timeout-ms = 10000
+        global-tab-list-enabled = true
 
         # Optional explicit GoldLeaf shardId -> Velocity registered server name mapping.
         # Unmapped shard IDs resolve directly to a Velocity server with the same name.
         [shard-to-server]
+
+        # Optional explicit GoldLeaf shardId -> multi-realm server-group mapping (goldleaf-ADR-036 §3.10).
+        # Dynamic 0x1D heartbeats also advertise each shard's server-group automatically.
+        [shard-to-server-group]
         """;
   }
 }

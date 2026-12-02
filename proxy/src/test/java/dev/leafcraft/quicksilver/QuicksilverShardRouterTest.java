@@ -19,6 +19,7 @@ package dev.leafcraft.quicksilver;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -196,8 +197,15 @@ class QuicksilverShardRouterTest {
       assertTrue(router.isShardDraining("shard-a"));
       assertEquals(Optional.of("backend-b"),
           router.resolveServerForSection("minecraft:overworld", 1, 1));
-      assertEquals(Optional.of("backend-b"),
-          router.resolveServerForSection("minecraft:overworld", 99, 99));
+      final Optional<String> unleasedResolved =
+          router.resolveServerForSection("minecraft:overworld", 99, 99);
+      assertTrue(unleasedResolved.isPresent());
+      assertNotEquals("backend-a", unleasedResolved.get());
+      assertEquals(
+          router.selectPrimaryForUnleasedRegion("minecraft:overworld", 99 >> 1, 99 >> 1, "global")
+              .map(config::resolveServerName),
+          unleasedResolved
+      );
 
       // Handoffs targeting draining shard-a are rejected fail-closed; handoffs to shard-b succeed.
       final UUID playerId = UUID.randomUUID();
@@ -348,6 +356,128 @@ class QuicksilverShardRouterTest {
       // Handoffs targeting suspect shard-a are rejected fail-closed.
       assertFalse(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
           "minecraft:overworld", UUID.randomUUID(), "shard-b", "shard-a", 0, 0)));
+    }
+  }
+
+  @Test
+  void unleasedRegionsUseDeterministicSuperRegionEhrwMatchingGoldLeaf() {
+    final AtomicLong clock = new AtomicLong(800_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-eu", "eu-central", "",
+        List.of(), 100, 40.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-a", "eu-central", "10.0.0.41", 25565, "10.0.0.41", 25590,
+          0L, 1L, 10_000, 12_000, 5, 0, 10_000L, 1_000, 100, 40_000, 0, 800_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-b", "eu-central", "10.0.0.42", 25565, "10.0.0.42", 25590,
+          0L, 1L, 10_000, 12_000, 5, 0, 10_000L, 1_000, 100, 40_000, 0, 800_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-c", "na-east", "10.0.0.43", 25565, "10.0.0.43", 25590,
+          0L, 1L, 10_000, 12_000, 5, 0, 10_000L, 1_000, 100, 40_000, 0, 800_000L)));
+
+      // All 16 regions in 4x4 super-region (0, 0) must resolve to the exact same eu-central shard.
+      final Optional<String> expected = router.selectPrimaryForUnleasedRegion(
+          "minecraft:overworld", 0, 0, "eu-central");
+      assertTrue(expected.isPresent());
+      assertTrue("shard-a".equals(expected.get()) || "shard-b".equals(expected.get()));
+      for (int rx = 0; rx < 4; rx++) {
+        for (int rz = 0; rz < 4; rz++) {
+          assertEquals(expected, router.selectPrimaryForUnleasedRegion(
+              "minecraft:overworld", rx, rz, "eu-central"));
+        }
+      }
+
+      // Guard IEEE-754 u == 1.0 boundary (hash64 == -1L) produces finite positive score.
+      final double maxScore = QuicksilverShardRouter.computeEhrwScore(-1L, 1_000);
+      assertTrue(Double.isFinite(maxScore) && maxScore > 0.0D);
+    }
+  }
+
+  @Test
+  void crowdOffloadRoutingEnforcesLeaseEpochFenceAndSelectsSamePopHeadroom() {
+    final AtomicLong clock = new AtomicLong(900_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-eu", "eu-central", "",
+        List.of(), 80, 35.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      // Primary is saturated (85 players >= softPlayerCap 80); two offload shards available.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-primary", "eu-central", "10.0.0.51", 25565, "10.0.0.51", 25590,
+          0L, 1L, 38_000, 42_000, 85, 1, 10_000L, 1_000, 80, 35_000, 0, 900_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-offload-eu", "eu-central", "10.0.0.52", 25565, "10.0.0.52", 25590,
+          0L, 1L, 12_000, 14_000, 15, 0, 10_000L, 1_000, 80, 35_000, 0, 900_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-offload-na", "na-east", "10.0.0.53", 25565, "10.0.0.53", 25590,
+          0L, 1L, 5_000, 6_000, 2, 0, 10_000L, 1_000, 80, 35_000, 0, 900_000L)));
+
+      router.onLeaseSync(new QuicksilverLshdCodec.LeaseSync(
+          "minecraft:overworld", 0, 0, "shard-primary", 4L, 950_000L));
+
+      // Stale/mismatched leaseEpoch 0x1E is rejected fail-closed (S-004).
+      assertFalse(router.onCrowdOffloadSync(new QuicksilverLshdCodec.CrowdOffloadSync(
+          "minecraft:overworld", 0, 0, "shard-primary", 3L, 80, 950_000L,
+          List.of("shard-offload-eu"), QuicksilverLshdCodec.TOPOLOGY_STAR_AGGREGATOR, "", 0,
+          900_000L)));
+
+      // Matching leaseEpoch 4 is accepted and routes saturated primary overflow to same-PoP offload.
+      assertTrue(router.onCrowdOffloadSync(new QuicksilverLshdCodec.CrowdOffloadSync(
+          "minecraft:overworld", 0, 0, "shard-primary", 4L, 80, 950_000L,
+          List.of("shard-offload-na", "shard-offload-eu"),
+          QuicksilverLshdCodec.TOPOLOGY_STAR_AGGREGATOR, "", 0, 900_000L)));
+      assertTrue(router.getCrowdOffloadRoster("minecraft:overworld", 0, 0).isPresent());
+      assertEquals(Optional.of("shard-offload-eu"),
+          router.resolveServerForSection("minecraft:overworld", 0, 0, "eu-central"));
+
+      // Mark shard-offload-eu DRAINING -> overflow automatically falls back to shard-offload-na.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-offload-eu", "eu-central", "10.0.0.52", 25565, "10.0.0.52", 25590,
+          0L, 2L, 12_000, 14_000, 15, 0, 10_000L, 1_000, 80, 35_000,
+          QuicksilverLshdCodec.NODE_FLAG_DRAINING, 900_000L)));
+      assertEquals(Optional.of("shard-offload-na"),
+          router.resolveServerForSection("minecraft:overworld", 0, 0, "eu-central"));
+    }
+  }
+
+  @Test
+  void lowLoadSinglePlayerConsolidatesOnUnsaturatedSameLocaleShard() {
+    final AtomicLong clock = new AtomicLong(950_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "shard-fedora", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-na", "na-east", "",
+        List.of(), 100, 40.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      // Idle cluster: both shards healthy in na-east with 0 players -> consolidates on defaultShard.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-fedora", "na-east", "10.0.0.61", 25571, "10.0.0.61", 25591,
+          0L, 1L, 3_000, 4_000, 0, 0, 10_000L, 1_000, 100, 40_000, 0, 950_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-bamboo", "na-east", "10.0.0.62", 25572, "10.0.0.62", 25592,
+          0L, 1L, 2_000, 3_000, 0, 0, 10_000L, 1_000, 100, 40_000, 0, 950_000L)));
+
+      for (int sx = -4; sx <= 8; sx += 2) {
+        assertEquals(Optional.of("shard-fedora"),
+            router.resolveServerForSection("minecraft:overworld", sx, 0, "na-east"));
+      }
+
+      // Single player active on shard-bamboo (low load) -> subsequent unleased logins consolidate
+      // onto shard-bamboo instead of splitting across idle shard-fedora.
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-bamboo", "na-east", "10.0.0.62", 25572, "10.0.0.62", 25592,
+          0L, 2L, 5_000, 6_000, 1, 2, 10_000L, 1_000, 100, 40_000, 0, 950_000L)));
+      for (int sx = -4; sx <= 8; sx += 2) {
+        assertEquals(Optional.of("shard-bamboo"),
+            router.resolveServerForSection("minecraft:overworld", sx, 0, "na-east"));
+      }
     }
   }
 }

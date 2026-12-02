@@ -30,6 +30,8 @@ import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.ServerConnection;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
 import com.velocitypowered.api.proxy.server.ServerInfo;
+import com.velocitypowered.proxy.VelocityServer;
+import dev.leafcraft.quicksilver.QuicksilverShardRouter;
 import java.util.List;
 import java.util.Optional;
 import net.kyori.adventure.text.Component;
@@ -79,6 +81,24 @@ public final class ServerCommand {
                 player.sendMessage(CommandMessages.SERVER_DOES_NOT_EXIST
                         .arguments(Argument.string("server", serverName)));
                 return -1;
+              }
+
+              if (server instanceof VelocityServer velocityServer) {
+                final QuicksilverShardRouter qsRouter = velocityServer.getQuicksilverShardRouter();
+                final String currentServer = player.getCurrentServer()
+                    .map(ServerConnection::getServerInfo)
+                    .map(ServerInfo::getName)
+                    .orElse(null);
+                if (qsRouter != null
+                    && qsRouter.isSameManagedShardGroup(currentServer, serverName)) {
+                  final String realm = qsRouter.resolveServerGroupForShard(currentServer);
+                  player.sendMessage(Component.text(
+                      "Cannot manually switch from '" + currentServer + "' to '" + serverName
+                          + "' within sharded realm '" + realm
+                          + "'; shards are routed automatically by spatial leases.",
+                      NamedTextColor.YELLOW));
+                  return 0;
+                }
               }
 
               player.createConnectionRequest(toConnect.get()).fireAndForget();

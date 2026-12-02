@@ -124,4 +124,35 @@ class QuicksilverLshdCodecTest {
     assertThrows(IOException.class,
         () -> QuicksilverLshdCodec.decodeClusterMembershipSync(tampered, "mesh-secret"));
   }
+
+  @Test
+  void crowdOffloadSyncRoundTripAndHmacFailClosed() throws IOException {
+    final QuicksilverLshdCodec.CrowdOffloadSync sync = new QuicksilverLshdCodec.CrowdOffloadSync(
+        "minecraft:overworld",
+        2,
+        -3,
+        "shard-primary",
+        7L,
+        80,
+        500_000L,
+        List.of("shard-offload-1", "shard-offload-2"),
+        QuicksilverLshdCodec.TOPOLOGY_STAR_AGGREGATOR,
+        "",
+        0,
+        400_000L
+    );
+    final byte[] encoded = QuicksilverLshdCodec.encodeCrowdOffloadSync(sync, "crowd-secret");
+
+    assertEquals(QuicksilverLshdCodec.FRAME_CROWD_OFFLOAD_SYNC,
+        QuicksilverLshdCodec.peekFrameType(encoded));
+    assertEquals(sync, QuicksilverLshdCodec.decodeCrowdOffloadSync(encoded, "crowd-secret"));
+
+    assertThrows(IOException.class,
+        () -> QuicksilverLshdCodec.decodeCrowdOffloadSync(encoded, "wrong-secret"));
+
+    final byte[] tampered = encoded.clone();
+    tampered[tampered.length - 1] ^= 0x2A;
+    assertThrows(IOException.class,
+        () -> QuicksilverLshdCodec.decodeCrowdOffloadSync(tampered, "crowd-secret"));
+  }
 }

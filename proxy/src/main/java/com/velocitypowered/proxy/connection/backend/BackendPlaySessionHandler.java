@@ -98,8 +98,15 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   private static final int MAXIMUM_PACKETS_TO_FLUSH =
       Integer.getInteger("velocity.max-packets-per-flush", 8192);
   private static final int LARGE_PACKET_THRESHOLD = 1024 * 128;
+  private static final int PACKET_ID_ADD_ENTITY_26_3 = 0x01;
   private static final int PACKET_ID_FORGET_LEVEL_CHUNK_26_3 = 0x26;
+  private static final int PACKET_ID_GAME_EVENT_26_3 = 0x27;
   private static final int PACKET_ID_LEVEL_CHUNK_WITH_LIGHT_26_3 = 0x2E;
+  private static final int PACKET_ID_REMOVE_ENTITIES_26_3 = 0x4E;
+  private static final int PACKET_ID_SET_CHUNK_CACHE_CENTER_26_3 = 0x60;
+  private static final int PACKET_ID_SET_CHUNK_CACHE_RADIUS_26_3 = 0x61;
+  private static final int PACKET_ID_SET_SIMULATION_DISTANCE_26_3 = 0x71;
+  private static final int GAME_EVENT_LEVEL_CHUNKS_LOAD_START = 13;
 
   private final VelocityServer server;
   private final VelocityServerConnection serverConn;
@@ -109,11 +116,13 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   private boolean exceptionTriggered = false;
   private int packetsFlushed;
   private QuicksilverChunkRefCodec.ChunkRefFrame pendingChunkTag;
+  private boolean suppressInitialLevelChunksLoadStart;
 
   BackendPlaySessionHandler(VelocityServer server, VelocityServerConnection serverConn) {
     this.server = server;
     this.serverConn = serverConn;
     this.playerConnection = serverConn.getPlayer().getConnection();
+    this.suppressInitialLevelChunksLoadStart = serverConn.isSeamlessTransfer();
 
     MinecraftSessionHandler psh = playerConnection.getActiveSessionHandler();
     if (!(psh instanceof ClientPlaySessionHandler)) {
@@ -138,6 +147,12 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
     }
 
     final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+    if (qsRouter != null && qsRouter.getGlobalTabListManager() != null) {
+      final String serverGroup =
+          qsRouter.resolveServerGroupForShard(serverConn.getServerInfo().getName());
+      qsRouter.getGlobalTabListManager().onPlayerConnectedToShard(
+          serverConn.getPlayer(), serverGroup);
+    }
     if (qsRouter != null && qsRouter.getChunkFanOutStore() != null
         && playerConnection.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_26_3)) {
       serverMc.write(new PluginMessagePacket(
@@ -184,6 +199,30 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   public boolean handle(JoinGamePacket packet) {
     // We receive this if the connection is reconfigured
     packet.setOnlineMode(serverConn.getPlayer().isOnlineMode());
+    if (playerSessionHandler != null) {
+      playerSessionHandler.updateDimensionInfo(packet.getDimension(), packet.getDimensionInfo());
+      playerSessionHandler.markAwaitingLevelChunksLoadStart();
+      playerSessionHandler.resetClientChunkViewState();
+    }
+    return false; // forward
+  }
+
+  @Override
+  public boolean handle(com.velocitypowered.proxy.protocol.packet.RespawnPacket packet) {
+    this.suppressInitialLevelChunksLoadStart = false;
+    if (playerSessionHandler != null) {
+      playerSessionHandler.updateDimensionInfo(packet.getDimension(), packet.getDimensionInfo());
+      playerSessionHandler.markAwaitingLevelChunksLoadStart();
+      playerSessionHandler.resetClientChunkViewState();
+    }
+    // The Minecraft client clears its local chunk cache on RespawnPacket; release proxy tracking
+    // so subsequent chunks in the new (or respawned) dimension are never suppressed (S-002/S-004).
+    final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+    final QuicksilverChunkFanOutStore fanOut =
+        qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
+    if (fanOut != null) {
+      fanOut.releaseAllForPlayer(serverConn.getPlayer().getUniqueId());
+    }
     return false; // forward
   }
 
@@ -380,6 +419,19 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
 
   @Override
   public boolean handle(RemovePlayerInfoPacket packet) {
+    final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+    if (qsRouter != null && qsRouter.getGlobalTabListManager() != null) {
+      final String serverGroup =
+          qsRouter.resolveServerGroupForShard(serverConn.getServerInfo().getName());
+      final java.util.List<java.util.UUID> filtered = qsRouter.getGlobalTabListManager()
+          .filterBackendRemovals(serverGroup, packet.getProfilesToRemove());
+      if (filtered.isEmpty()) {
+        return true;
+      }
+      if (filtered.size() != packet.getProfilesToRemove().size()) {
+        packet.setProfilesToRemove(filtered);
+      }
+    }
     serverConn.getPlayer().getTabList().processRemove(packet);
     return false;
   }
@@ -553,12 +605,32 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
     final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
     final QuicksilverChunkFanOutStore fanOut =
         qsRouter != null ? qsRouter.getChunkFanOutStore() : null;
-    if (fanOut != null && buf.isReadable()
+    if (buf.isReadable()
         && playerConnection.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_26_3)) {
       final int readerIdx = buf.readerIndex();
       try {
         final int packetId = ProtocolUtils.readVarInt(buf);
-        if (packetId == PACKET_ID_LEVEL_CHUNK_WITH_LIGHT_26_3 && buf.readableBytes() >= 8) {
+        if (packetId == PACKET_ID_GAME_EVENT_26_3 && buf.readableBytes() >= 1) {
+          final int eventId = buf.readUnsignedByte();
+          buf.readerIndex(readerIdx);
+          if (eventId == GAME_EVENT_LEVEL_CHUNKS_LOAD_START) {
+            final boolean clientAwaiting = this.playerSessionHandler != null
+                && this.playerSessionHandler.isAwaitingLevelChunksLoadStart();
+            final boolean suppress = shouldSuppressLevelChunksLoadStart(
+                this.suppressInitialLevelChunksLoadStart, clientAwaiting);
+            this.suppressInitialLevelChunksLoadStart = false;
+            if (suppress) {
+              // Suppress vanilla LEVEL_CHUNKS_LOAD_START during seamless same-dimension shard swaps
+              // only when the client is NOT currently stuck on ReceivingLevelScreen.
+              return;
+            }
+            if (this.playerSessionHandler != null) {
+              this.playerSessionHandler.onLevelChunksLoadStartForwarded();
+            }
+          }
+        } else if (fanOut != null
+            && packetId == PACKET_ID_LEVEL_CHUNK_WITH_LIGHT_26_3
+            && buf.readableBytes() >= 8) {
           final int chunkX = buf.readInt();
           final int chunkZ = buf.readInt();
           buf.readerIndex(readerIdx);
@@ -590,13 +662,69 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
             }
             return;
           }
-        } else if (packetId == PACKET_ID_FORGET_LEVEL_CHUNK_26_3 && buf.readableBytes() >= 8) {
+        } else if (fanOut != null
+            && packetId == PACKET_ID_FORGET_LEVEL_CHUNK_26_3
+            && buf.readableBytes() >= 8) {
           final long packedPos = buf.readLong();
           final int chunkX = (int) packedPos;
           final int chunkZ = (int) (packedPos >> 32);
           buf.readerIndex(readerIdx);
           fanOut.release(serverConn.getPlayer().getUniqueId(), resolveCurrentWorldId(),
               chunkX, chunkZ);
+        } else if (packetId == PACKET_ID_ADD_ENTITY_26_3
+            && this.playerSessionHandler != null
+            && buf.readableBytes() >= 18) {
+          final int entityId = ProtocolUtils.readVarInt(buf);
+          final java.util.UUID entityUuid = ProtocolUtils.readUuid(buf);
+          buf.readerIndex(readerIdx);
+          if (server.getPlayer(entityUuid).isEmpty()) {
+            this.playerSessionHandler.trackSpawnedNonPlayerEntity(entityId);
+          }
+        } else if (packetId == PACKET_ID_REMOVE_ENTITIES_26_3
+            && this.playerSessionHandler != null
+            && buf.readableBytes() >= 1) {
+          final int count = ProtocolUtils.readVarInt(buf);
+          if (count > 0 && count <= 4_096) {
+            for (int i = 0; i < count && buf.isReadable(); i++) {
+              this.playerSessionHandler.untrackNonPlayerEntity(ProtocolUtils.readVarInt(buf));
+            }
+          }
+          buf.readerIndex(readerIdx);
+        } else if (packetId == PACKET_ID_SET_CHUNK_CACHE_RADIUS_26_3
+            && this.playerSessionHandler != null
+            && buf.isReadable()) {
+          final int radius = ProtocolUtils.readVarInt(buf);
+          buf.readerIndex(readerIdx);
+          if (!this.playerSessionHandler.shouldForwardChunkCacheRadius(radius)) {
+            return;
+          }
+        } else if (packetId == PACKET_ID_SET_SIMULATION_DISTANCE_26_3
+            && this.playerSessionHandler != null
+            && buf.isReadable()) {
+          final int distance = ProtocolUtils.readVarInt(buf);
+          buf.readerIndex(readerIdx);
+          if (!this.playerSessionHandler.shouldForwardSimulationDistance(distance)) {
+            return;
+          }
+        } else if (packetId == PACKET_ID_SET_CHUNK_CACHE_CENTER_26_3
+            && this.playerSessionHandler != null
+            && buf.readableBytes() >= 2) {
+          final int centerX = ProtocolUtils.readVarInt(buf);
+          final int centerZ = ProtocolUtils.readVarInt(buf);
+          buf.readerIndex(readerIdx);
+          if (!this.playerSessionHandler.shouldForwardChunkCacheCenter(centerX, centerZ)) {
+            return;
+          }
+          final int knownRadius = this.playerSessionHandler.getLastSentChunkCacheRadius();
+          if (fanOut != null && knownRadius > 0) {
+            fanOut.evictOutsideView(
+                serverConn.getPlayer().getUniqueId(),
+                resolveCurrentWorldId(),
+                centerX,
+                centerZ,
+                knownRadius + 1
+            );
+          }
         } else {
           buf.readerIndex(readerIdx);
         }
@@ -612,9 +740,32 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
     }
   }
 
+  /**
+   * Determines whether an inbound {@code LEVEL_CHUNKS_LOAD_START} (game event 13) packet should be
+   * suppressed during a seamless shard swap.
+   *
+   * <p>Suppression is only safe when the client is already in-world ({@code !clientAwaiting}). If
+   * a prior non-seamless switch or dimension change left the client on {@code ReceivingLevelScreen}
+   * before a seamless bounce-back arrived, the packet MUST be forwarded so the client closes the
+   * loading screen.</p>
+   *
+   * @param suppressInitialForConn whether this backend connection is a seamless transfer
+   * @param clientAwaiting         whether the client still awaits {@code LEVEL_CHUNKS_LOAD_START}
+   * @return {@code true} if safe to suppress, {@code false} if it must be forwarded
+   */
+  public static boolean shouldSuppressLevelChunksLoadStart(
+      final boolean suppressInitialForConn,
+      final boolean clientAwaiting
+  ) {
+    return suppressInitialForConn && !clientAwaiting;
+  }
+
   private String resolveCurrentWorldId() {
-    if (playerSessionHandler != null && playerSessionHandler.getCurrentDimensionId() != null) {
-      return playerSessionHandler.getCurrentDimensionId();
+    if (playerSessionHandler != null) {
+      final String dim = playerSessionHandler.getCurrentDimensionId();
+      if (dim != null && !dim.isBlank()) {
+        return dim;
+      }
     }
     return "minecraft:overworld";
   }

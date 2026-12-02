@@ -117,6 +117,10 @@ public class RespawnPacket implements MinecraftPacket {
     return dataToKeep;
   }
 
+  public DimensionInfo getDimensionInfo() {
+    return dimensionInfo;
+  }
+
   public void setDataToKeep(byte dataToKeep) {
     this.dataToKeep = dataToKeep;
   }

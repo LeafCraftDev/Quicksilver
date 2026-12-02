@@ -45,6 +45,7 @@ public final class QuicksilverLshdListener implements AutoCloseable {
   private final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler;
   private final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler;
   private final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler;
+  private final @Nullable Consumer<QuicksilverLshdCodec.CrowdOffloadSync> crowdOffloadHandler;
   private final String clusterSecret;
   private final AtomicBoolean closed = new AtomicBoolean(false);
   private final Thread ioThread;
@@ -56,6 +57,7 @@ public final class QuicksilverLshdListener implements AutoCloseable {
       final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler,
       final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler,
       final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.CrowdOffloadSync> crowdOffloadHandler,
       final String clusterSecret
   ) {
     this.channel = channel;
@@ -64,6 +66,7 @@ public final class QuicksilverLshdListener implements AutoCloseable {
     this.handoffHandler = Objects.requireNonNull(handoffHandler, "handoffHandler");
     this.heartbeatHandler = heartbeatHandler;
     this.membershipHandler = membershipHandler;
+    this.crowdOffloadHandler = crowdOffloadHandler;
     this.clusterSecret = clusterSecret == null ? "" : clusterSecret;
     this.ioThread = new Thread(this::receiveLoop, "quicksilver-lshd-io");
     this.ioThread.setDaemon(true);
@@ -139,6 +142,35 @@ public final class QuicksilverLshdListener implements AutoCloseable {
       final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler,
       final String clusterSecret
   ) throws IOException {
+    return bind(bindHost, bindPort, leaseHandler, handoffHandler, heartbeatHandler,
+        membershipHandler, null, clusterSecret);
+  }
+
+  /**
+   * Opens and binds a UDP {@link DatagramChannel} on {@code (bindHost, bindPort)} with optional
+   * authenticated {@code 0x1D}, {@code 0x1E}, and {@code 0x1F} dispatch ({@code goldleaf-ADR-036}).
+   *
+   * @param bindHost            bind host address
+   * @param bindPort            bind UDP port ({@code 0} for ephemeral port)
+   * @param leaseHandler        callback for decoded {@code 0x13} lease frames
+   * @param handoffHandler      callback for decoded {@code 0x14} player handoff frames
+   * @param heartbeatHandler    optional callback for authenticated {@code 0x1D} heartbeat frames
+   * @param membershipHandler   optional callback for authenticated {@code 0x1F} membership frames
+   * @param crowdOffloadHandler optional callback for authenticated {@code 0x1E} offload frames
+   * @param clusterSecret       shared secret authenticating {@code 0x1D}/{@code 0x1E}/{@code 0x1F}
+   * @return started listener
+   * @throws IOException if binding fails
+   */
+  public static QuicksilverLshdListener bind(
+      final String bindHost,
+      final int bindPort,
+      final Consumer<QuicksilverLshdCodec.LeaseSync> leaseHandler,
+      final Consumer<QuicksilverLshdCodec.PlayerHandoff> handoffHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ShardHeartbeatLoad> heartbeatHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.ClusterMembershipSync> membershipHandler,
+      final @Nullable Consumer<QuicksilverLshdCodec.CrowdOffloadSync> crowdOffloadHandler,
+      final String clusterSecret
+  ) throws IOException {
     final DatagramChannel channel = DatagramChannel.open();
     try {
       channel.configureBlocking(true);
@@ -146,7 +178,7 @@ public final class QuicksilverLshdListener implements AutoCloseable {
       final InetSocketAddress local = (InetSocketAddress) channel.getLocalAddress();
       return new QuicksilverLshdListener(
           channel, local, leaseHandler, handoffHandler, heartbeatHandler, membershipHandler,
-          clusterSecret);
+          crowdOffloadHandler, clusterSecret);
     } catch (final IOException ex) {
       try {
         channel.close();
@@ -229,6 +261,12 @@ public final class QuicksilverLshdListener implements AutoCloseable {
           if (this.heartbeatHandler != null) {
             this.heartbeatHandler.accept(
                 QuicksilverLshdCodec.decodeShardHeartbeatLoad(payload, this.clusterSecret));
+          }
+        }
+        case QuicksilverLshdCodec.FRAME_CROWD_OFFLOAD_SYNC -> {
+          if (this.crowdOffloadHandler != null) {
+            this.crowdOffloadHandler.accept(
+                QuicksilverLshdCodec.decodeCrowdOffloadSync(payload, this.clusterSecret));
           }
         }
         case QuicksilverLshdCodec.FRAME_CLUSTER_MEMBERSHIP_SYNC -> {

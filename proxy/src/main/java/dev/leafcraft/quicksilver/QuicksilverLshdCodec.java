@@ -49,10 +49,14 @@ public final class QuicksilverLshdCodec {
   public static final byte FRAME_LEASE_SYNC = 0x13;
   public static final byte FRAME_PLAYER_HANDOFF = 0x14;
   public static final byte FRAME_SHARD_HEARTBEAT_LOAD = 0x1D;
+  public static final byte FRAME_CROWD_OFFLOAD_SYNC = 0x1E;
   public static final byte FRAME_CLUSTER_MEMBERSHIP_SYNC = 0x1F;
   public static final int AUTH_HMAC_TAG_BYTES = 16;
   public static final int NODE_FLAG_DRAINING = 1 << 0;
   public static final int NODE_FLAG_EMPTY_DISK_BOOTSTRAP = 1 << 1;
+  public static final int TOPOLOGY_STAR_AGGREGATOR = 0;
+  public static final int TOPOLOGY_LAN_MULTICAST = 1;
+  public static final int MAX_CROWD_OFFLOAD_SHARDS = 16;
   public static final int MEMBER_STATE_ACTIVE = 0;
   public static final int MEMBER_STATE_DRAINING = 1;
   public static final int MEMBER_STATE_SUSPECT = 2;
@@ -264,8 +268,49 @@ public final class QuicksilverLshdCodec {
       int softPlayerCap,
       int msptSoftCeilingMicros,
       int nodeFlags,
-      long timestampMillis
+      long timestampMillis,
+      String serverGroup
   ) {
+    /**
+     * Normalizes {@code serverGroup} to lowercase, defaulting blank values to {@code "default"}.
+     */
+    public ShardHeartbeatLoad {
+      serverGroup = (serverGroup == null || serverGroup.isBlank())
+          ? "default"
+          : serverGroup.trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * Backward-compatible constructor defaulting {@code serverGroup} to {@code "default"}.
+     */
+    public ShardHeartbeatLoad(
+        final String nodeId,
+        final String localeGroup,
+        final String mcHost,
+        final int mcPort,
+        final String lshdHost,
+        final int lshdPort,
+        final long membershipEpoch,
+        final long frameSeq,
+        final int msptMeanMicros,
+        final int msptP95Micros,
+        final int activePlayers,
+        final int localRegionsOwned,
+        final long nvmeFreeMb,
+        final int capacityWeightMilli,
+        final int softPlayerCap,
+        final int msptSoftCeilingMicros,
+        final int nodeFlags,
+        final long timestampMillis
+    ) {
+      this(
+          nodeId, localeGroup, mcHost, mcPort, lshdHost, lshdPort,
+          membershipEpoch, frameSeq, msptMeanMicros, msptP95Micros,
+          activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeightMilli,
+          softPlayerCap, msptSoftCeilingMicros, nodeFlags, timestampMillis, "default"
+      );
+    }
+
     /**
      * Returns {@code true} if the shard advertised {@code NODE_FLAG_DRAINING}.
      */
@@ -323,6 +368,9 @@ public final class QuicksilverLshdCodec {
       body.writeInt(heartbeat.msptSoftCeilingMicros());
       body.writeByte(heartbeat.nodeFlags() & 0xFF);
       body.writeLong(heartbeat.timestampMillis());
+      if (!"default".equals(heartbeat.serverGroup())) {
+        body.writeUTF(heartbeat.serverGroup());
+      }
     }
     return wrapAuthenticatedEnvelope(FRAME_SHARD_HEARTBEAT_LOAD, bodyBuf.toByteArray(), clusterSecret);
   }
@@ -362,6 +410,7 @@ public final class QuicksilverLshdCodec {
       final int msptSoftCeilingMicros = body.readInt();
       final int nodeFlags = body.readUnsignedByte();
       final long timestampMillis = body.readLong();
+      final String serverGroup = bais.available() > 0 ? body.readUTF() : "default";
       if (bais.available() != 0) {
         throw new IOException("Unexpected trailing bytes in 0x1D heartbeat: " + bais.available());
       }
@@ -369,7 +418,7 @@ public final class QuicksilverLshdCodec {
           nodeId, localeGroup, mcHost, mcPort, lshdHost, lshdPort,
           membershipEpoch, frameSeq, msptMeanMicros, msptP95Micros,
           activePlayers, localRegionsOwned, nvmeFreeMb, capacityWeightMilli,
-          softPlayerCap, msptSoftCeilingMicros, nodeFlags, timestampMillis);
+          softPlayerCap, msptSoftCeilingMicros, nodeFlags, timestampMillis, serverGroup);
       validateHeartbeat(decoded);
       return decoded;
     }
@@ -400,6 +449,9 @@ public final class QuicksilverLshdCodec {
     }
     if (hb.softPlayerCap() <= 0 || hb.msptSoftCeilingMicros() <= 0) {
       throw new IOException("Invalid 0x1D saturation caps");
+    }
+    if (hb.serverGroup().length() > 32) {
+      throw new IOException("Invalid 0x1D serverGroup: " + hb.serverGroup());
     }
   }
 
@@ -690,6 +742,154 @@ public final class QuicksilverLshdCodec {
           || kick.winningProxyId().isBlank()) {
         throw new IOException("Invalid 0x1F duplicate kick notice");
       }
+    }
+  }
+
+  /**
+   * Decoded {@code 0x1E} same-section Shared-World Crowd Offload roster sync wire-compatible with
+   * GoldLeaf's {@code goldleaf-ADR-036} A.1.3 layout.
+   */
+  public record CrowdOffloadSync(
+      String worldId,
+      int sectionX,
+      int sectionZ,
+      String primaryShardId,
+      long leaseEpoch,
+      int maxPlayersPerOffload,
+      long expiresAtMillis,
+      List<String> offloadShardIds,
+      int topologyMode,
+      String multicastGroup,
+      int multicastPort,
+      long timestampMillis
+  ) {
+    /**
+     * Normalizes immutable list and optional multicast group string.
+     */
+    public CrowdOffloadSync {
+      offloadShardIds = offloadShardIds == null ? List.of() : List.copyOf(offloadShardIds);
+      multicastGroup = multicastGroup == null ? "" : multicastGroup;
+    }
+  }
+
+  /**
+   * Encodes a {@code 0x1E} {@link CrowdOffloadSync} frame wrapped in the {@code A.1.1}
+   * CRC-32C + HMAC-SHA256 authenticated envelope.
+   *
+   * @param sync          crowd-offload roster payload
+   * @param clusterSecret shared secret (empty allowed for loopback/static)
+   * @return serialized {@code LSHD} datagram
+   * @throws IOException if validation or encoding fails
+   */
+  public static byte[] encodeCrowdOffloadSync(
+      final CrowdOffloadSync sync,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    Objects.requireNonNull(sync, "sync");
+    validateCrowdOffloadSync(sync);
+    final ByteArrayOutputStream bodyBuf =
+        new ByteArrayOutputStream(96 + sync.offloadShardIds().size() * 24);
+    try (DataOutputStream out = new DataOutputStream(bodyBuf)) {
+      out.writeUTF(sync.worldId());
+      out.writeInt(sync.sectionX());
+      out.writeInt(sync.sectionZ());
+      out.writeUTF(sync.primaryShardId());
+      out.writeLong(sync.leaseEpoch());
+      out.writeInt(sync.maxPlayersPerOffload());
+      out.writeLong(sync.expiresAtMillis());
+      out.writeByte(sync.offloadShardIds().size());
+      for (final String offloadId : sync.offloadShardIds()) {
+        out.writeUTF(offloadId);
+      }
+      out.writeByte(sync.topologyMode());
+      out.writeUTF(sync.topologyMode() == TOPOLOGY_LAN_MULTICAST ? sync.multicastGroup() : "");
+      out.writeShort(sync.topologyMode() == TOPOLOGY_LAN_MULTICAST ? sync.multicastPort() : 0);
+      out.writeLong(sync.timestampMillis());
+    }
+    return wrapAuthenticatedEnvelope(FRAME_CROWD_OFFLOAD_SYNC, bodyBuf.toByteArray(), clusterSecret);
+  }
+
+  /**
+   * Decodes and authenticates a {@code 0x1E} {@link CrowdOffloadSync} frame fail-closed
+   * ({@code S-004}).
+   *
+   * @param frameBytes    raw datagram bytes
+   * @param clusterSecret shared secret
+   * @return decoded crowd-offload roster
+   * @throws IOException if CRC-32C, HMAC-SHA256, or payload validation fails
+   */
+  public static CrowdOffloadSync decodeCrowdOffloadSync(
+      final byte[] frameBytes,
+      final @Nullable String clusterSecret
+  ) throws IOException {
+    final byte[] bodyBytes =
+        unwrapAuthenticatedEnvelope(frameBytes, FRAME_CROWD_OFFLOAD_SYNC, clusterSecret);
+    try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bodyBytes))) {
+      final String worldId = in.readUTF();
+      final int sectionX = in.readInt();
+      final int sectionZ = in.readInt();
+      final String primaryShardId = in.readUTF();
+      final long leaseEpoch = in.readLong();
+      final int maxPlayersPerOffload = in.readInt();
+      final long expiresAtMillis = in.readLong();
+      final int offloadCount = in.readUnsignedByte();
+      if (offloadCount > MAX_CROWD_OFFLOAD_SHARDS) {
+        throw new IOException("Invalid 0x1E offloadCount: " + offloadCount);
+      }
+      final List<String> offloadShardIds = new ArrayList<>(offloadCount);
+      for (int i = 0; i < offloadCount; i++) {
+        offloadShardIds.add(in.readUTF());
+      }
+      final int topologyMode = in.readUnsignedByte();
+      final String multicastGroup = in.readUTF();
+      final int multicastPort = in.readUnsignedShort();
+      final long timestampMillis = in.readLong();
+      final CrowdOffloadSync sync = new CrowdOffloadSync(
+          worldId,
+          sectionX,
+          sectionZ,
+          primaryShardId,
+          leaseEpoch,
+          maxPlayersPerOffload,
+          expiresAtMillis,
+          offloadShardIds,
+          topologyMode,
+          multicastGroup,
+          multicastPort,
+          timestampMillis
+      );
+      validateCrowdOffloadSync(sync);
+      return sync;
+    }
+  }
+
+  private static void validateCrowdOffloadSync(final CrowdOffloadSync sync) throws IOException {
+    if (sync.worldId() == null || sync.worldId().isBlank()
+        || sync.primaryShardId() == null || sync.primaryShardId().isBlank()) {
+      throw new IOException("0x1E worldId and primaryShardId must not be blank");
+    }
+    if (sync.leaseEpoch() <= 0L) {
+      throw new IOException("0x1E leaseEpoch must be > 0, got " + sync.leaseEpoch());
+    }
+    if (sync.maxPlayersPerOffload() <= 0) {
+      throw new IOException("0x1E maxPlayersPerOffload must be > 0");
+    }
+    if (sync.offloadShardIds().size() > MAX_CROWD_OFFLOAD_SHARDS) {
+      throw new IOException("0x1E offloadShardIds exceeds max " + MAX_CROWD_OFFLOAD_SHARDS);
+    }
+    for (final String offloadId : sync.offloadShardIds()) {
+      if (offloadId == null || offloadId.isBlank() || offloadId.equals(sync.primaryShardId())) {
+        throw new IOException("0x1E invalid offloadShardId: " + offloadId);
+      }
+    }
+    if (sync.topologyMode() != TOPOLOGY_STAR_AGGREGATOR
+        && sync.topologyMode() != TOPOLOGY_LAN_MULTICAST) {
+      throw new IOException("0x1E invalid topologyMode: " + sync.topologyMode());
+    }
+    if (sync.topologyMode() == TOPOLOGY_LAN_MULTICAST
+        && (sync.multicastGroup().isBlank() || sync.multicastPort() < 1
+        || sync.multicastPort() > 65_535)) {
+      throw new IOException("0x1E LAN_MULTICAST requires valid multicastGroup and multicastPort");
     }
   }
 

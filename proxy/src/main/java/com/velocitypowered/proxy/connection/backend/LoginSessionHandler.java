@@ -43,9 +43,13 @@ import com.velocitypowered.proxy.protocol.packet.LoginPluginResponsePacket;
 import com.velocitypowered.proxy.protocol.packet.ServerLoginSuccessPacket;
 import com.velocitypowered.proxy.protocol.packet.SetCompressionPacket;
 import com.velocitypowered.proxy.util.except.QuietRuntimeException;
+import dev.leafcraft.quicksilver.QuicksilverConfig;
+import dev.leafcraft.quicksilver.QuicksilverProxyTagCodec;
+import dev.leafcraft.quicksilver.QuicksilverShardRouter;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
@@ -104,6 +108,35 @@ public class LoginSessionHandler implements MinecraftSessionHandler {
               packet.getId(), true, forwardingData);
       mc.write(response);
       informationForwarded = true;
+    } else if (packet.getChannel().equals(QuicksilverProxyTagCodec.CHANNEL)) {
+      final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+      if (qsRouter == null || !qsRouter.getConfig().enabled()) {
+        mc.write(new LoginPluginResponsePacket(packet.getId(), false, Unpooled.EMPTY_BUFFER));
+        return true;
+      }
+      final QuicksilverConfig qsConfig = qsRouter.getConfig();
+      final ConnectedPlayer player = serverConn.getPlayer();
+      try {
+        final byte[] encoded = QuicksilverProxyTagCodec.encode(
+            qsConfig.proxyId(),
+            qsConfig.localeGroup(),
+            player.getUniqueId(),
+            System.currentTimeMillis(),
+            qsConfig.clusterSecret()
+        );
+        mc.write(new LoginPluginResponsePacket(
+            packet.getId(),
+            true,
+            Unpooled.wrappedBuffer(encoded)
+        ));
+      } catch (final IOException ex) {
+        logger.warn(
+            "[Quicksilver S-004] Failed to encode goldleaf:proxy_tag for player {}",
+            player.getUniqueId(),
+            ex
+        );
+        mc.write(new LoginPluginResponsePacket(packet.getId(), false, Unpooled.EMPTY_BUFFER));
+      }
     } else {
       // Don't understand, fire event if we have subscribers
       if (!this.server.getEventManager().hasSubscribers(ServerLoginPluginMessageEvent.class)) {

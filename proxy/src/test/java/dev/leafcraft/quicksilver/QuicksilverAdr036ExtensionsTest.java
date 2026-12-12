@@ -62,6 +62,38 @@ class QuicksilverAdr036ExtensionsTest {
     assertEquals("qs-eu-1", decoded.proxyId());
     assertEquals("eu-central", decoded.localeGroup());
     assertEquals(now, decoded.timestampMillis());
+    assertEquals(QuicksilverProxyTagCodec.NO_ORIGIN_ENTITY_ID, decoded.originEntityId());
+
+    // v2 carries HMAC-bound originEntityId for abrupt SIGKILL failover self-entityId preservation
+    final int originEntityId = 0x4123_4567;
+    final byte[] encodedV2 = QuicksilverProxyTagCodec.encode(
+        "qs-eu-1", "EU-Central", playerId, now, originEntityId, "cluster-secret-xyz");
+    final QuicksilverProxyTagCodec.ProxyTag decodedV2 = QuicksilverProxyTagCodec.decodeAndVerify(
+        encodedV2, playerId, "cluster-secret-xyz", now + 250L, 30_000L);
+    assertEquals(QuicksilverProxyTagCodec.VERSION_2, decodedV2.version());
+    assertEquals("qs-eu-1", decodedV2.proxyId());
+    assertEquals("eu-central", decodedV2.localeGroup());
+    assertEquals(now, decodedV2.timestampMillis());
+    assertEquals(originEntityId, decodedV2.originEntityId());
+
+    // Tampering originEntityId invalidates HMAC fail-closed (S-004)
+    final byte[] tamperedV2 = encodedV2.clone();
+    tamperedV2[tamperedV2.length - QuicksilverProxyTagCodec.HMAC_TAG_LENGTH - 1] ^= 0x01;
+    assertThrows(IOException.class, () -> QuicksilverProxyTagCodec.decodeAndVerify(
+        tamperedV2, playerId, "cluster-secret-xyz", now + 250L, 30_000L));
+
+    // v2 with non-positive originEntityId must fail closed (S-004)
+    final java.io.ByteArrayOutputStream badV2Out = new java.io.ByteArrayOutputStream();
+    try (java.io.DataOutputStream dos = new java.io.DataOutputStream(badV2Out)) {
+      dos.writeByte(QuicksilverProxyTagCodec.VERSION_2);
+      dos.writeUTF("qs-eu-1");
+      dos.writeUTF("eu-central");
+      dos.writeLong(now);
+      dos.writeInt(0);
+      dos.write(new byte[QuicksilverProxyTagCodec.HMAC_TAG_LENGTH]);
+    }
+    assertThrows(IOException.class, () -> QuicksilverProxyTagCodec.decodeAndVerify(
+        badV2Out.toByteArray(), playerId, "", now, 30_000L));
 
     // Wrong secret rejected fail-closed (S-004)
     assertThrows(IOException.class, () -> QuicksilverProxyTagCodec.decodeAndVerify(

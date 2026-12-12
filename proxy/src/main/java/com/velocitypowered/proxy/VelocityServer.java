@@ -69,6 +69,7 @@ import com.velocitypowered.proxy.util.ResourceUtils;
 import com.velocitypowered.proxy.util.VelocityChannelRegistrar;
 import com.velocitypowered.proxy.util.ratelimit.Ratelimiter;
 import com.velocitypowered.proxy.util.ratelimit.Ratelimiters;
+import dev.leafcraft.quicksilver.QuicksilverCommand;
 import dev.leafcraft.quicksilver.QuicksilverConfig;
 import dev.leafcraft.quicksilver.QuicksilverShardRouter;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
@@ -267,6 +268,13 @@ public class VelocityServer implements ProxyServer, ForwardingAudience {
             .plugin(VelocityVirtualPlugin.INSTANCE)
             .build(),
         velocityParentCommand
+    );
+    final BrigadierCommand quicksilverCommand = QuicksilverCommand.create(this);
+    commandManager.register(
+        commandManager.metaBuilder(quicksilverCommand)
+            .plugin(VelocityVirtualPlugin.INSTANCE)
+            .build(),
+        quicksilverCommand
     );
     final BrigadierCommand callbackCommand = CallbackCommand.create();
     commandManager.register(

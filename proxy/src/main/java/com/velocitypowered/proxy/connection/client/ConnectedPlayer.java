@@ -815,7 +815,26 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
 
       switch (event.getResult()) {
         case DisconnectPlayer res -> disconnect(res.getReasonComponent());
-        case RedirectPlayer res -> createConnectionRequest(res.getServer(), previousConnection).connect()
+        case RedirectPlayer res -> {
+          final dev.leafcraft.quicksilver.QuicksilverShardRouter qsRouter =
+              server.getQuicksilverShardRouter();
+          final boolean trySeamlessFailover = kickedFromCurrent
+              && qsRouter != null
+              && qsRouter.getConfig().enabled()
+              && previousConnection != null
+              && previousConnection.hasCompletedJoin()
+              && !previousConnection.getServer().getServerInfo().equals(res.getServer().getServerInfo())
+              && connection.getState() == StateRegistry.PLAY
+              && !getProtocolVersion().lessThan(ProtocolVersion.MINECRAFT_1_20_2);
+          final CompletableFuture<ConnectionRequestBuilder.Result> redirectFuture =
+              trySeamlessFailover
+                  ? connectSeamless(
+                      res.getServer(),
+                      previousConnection,
+                      qsRouter.getConfig().gateTimeoutMs(),
+                      true)
+                  : createConnectionRequest(res.getServer(), previousConnection).connect();
+          redirectFuture
                 .whenCompleteAsync((status, throwable) -> {
                   if (throwable != null) {
                     handleConnectionException(res.getServer(), throwable, true);
@@ -854,6 +873,7 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
                     }
                   }
                 }, connection.eventLoop());
+        }
         case Notify res -> {
           if (event.kickedDuringServerConnect() && previousConnection != null) {
             sendMessage(res.getMessageComponent());
@@ -961,8 +981,11 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
     if (fanOut != null) {
       fanOut.releaseAllForPlayer(this.getUniqueId());
     }
-    if (qsRouter != null && qsRouter.getGlobalTabListManager() != null) {
-      qsRouter.getGlobalTabListManager().onPlayerDisconnected(this.getUniqueId());
+    if (qsRouter != null) {
+      qsRouter.onPlayerDisconnected(this.getUniqueId());
+      if (qsRouter.getGlobalTabListManager() != null) {
+        qsRouter.getGlobalTabListManager().onPlayerDisconnected(this.getUniqueId());
+      }
     }
     if (connectionInFlight != null) {
       connectionInFlight.disconnect();
@@ -1525,6 +1548,21 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
       final long gateTimeoutMs,
       final boolean fallbackToStandard
   ) {
+    return connectSeamless(target, null, gateTimeoutMs, fallbackToStandard);
+  }
+
+  /**
+   * Internal Quicksilver seamless transfer entry point supporting both live shard handoffs
+   * ({@code connectedServer != null}) and abrupt backend crash failover ({@code connectedServer == null},
+   * using {@code previousConnection}'s registry fingerprints and entity ID while keeping the client
+   * in {@code PLAY} state; {@code quicksilver-ADR-001}, {@code S-004}).
+   */
+  CompletableFuture<ConnectionRequestBuilder.Result> connectSeamless(
+      final RegisteredServer target,
+      final @Nullable VelocityServerConnection previousConnection,
+      final long gateTimeoutMs,
+      final boolean fallbackToStandard
+  ) {
     Preconditions.checkNotNull(target, "target");
     if (gateTimeoutMs <= 0L) {
       throw new IllegalArgumentException("gateTimeoutMs must be > 0, got " + gateTimeoutMs);
@@ -1544,13 +1582,15 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
         outer.complete(plainResult(ALREADY_CONNECTED, target));
         return;
       }
+      final VelocityServerConnection originConnection =
+          connectedServer != null ? connectedServer : previousConnection;
       if (connectionInFlight != null
-          || connectedServer == null
-          || !connectedServer.hasCompletedJoin()
+          || originConnection == null
+          || !originConnection.hasCompletedJoin()
           || connection.getState() != StateRegistry.PLAY
           || getProtocolVersion().lessThan(ProtocolVersion.MINECRAFT_1_20_2)) {
         if (fallbackToStandard) {
-          createConnectionRequest(target).connect().whenComplete((res, ex) -> {
+          createConnectionRequest(target, previousConnection).connect().whenComplete((res, ex) -> {
             if (ex != null) {
               outer.completeExceptionally(ex);
             } else {
@@ -1564,8 +1604,10 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
       }
 
       final VelocityServerConnection con =
-          new VelocityServerConnection(vrs, connectedServer.getServer(), this, server);
+          new VelocityServerConnection(vrs, originConnection.getServer(), this, server);
       con.setSeamlessTransfer(true);
+      con.setOriginRegistryFingerprints(originConnection.getRegistryFingerprints());
+      con.setOriginEntityId(originConnection.getEntityId());
       connectionInFlight = con;
 
       final boolean entered = enterSeamlessTransferGate(gateTimeoutMs, () -> {
@@ -1579,7 +1621,7 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
       if (!entered) {
         connectionInFlight = null;
         if (fallbackToStandard) {
-          createConnectionRequest(target).connect().whenComplete((res, ex) -> {
+          createConnectionRequest(target, previousConnection).connect().whenComplete((res, ex) -> {
             if (ex != null) {
               outer.completeExceptionally(ex);
             } else {
@@ -1605,7 +1647,7 @@ public class ConnectedPlayer implements MinecraftConnectionAssociation, Player, 
         if (fallbackToStandard && isActive()) {
           logger.info("[Quicksilver] Falling back to standard Velocity transfer for {} -> {}",
               getUsername(), target.getServerInfo().getName());
-          createConnectionRequest(target).connect().whenComplete((fbRes, fbEx) -> {
+          createConnectionRequest(target, previousConnection).connect().whenComplete((fbRes, fbEx) -> {
             if (fbEx != null) {
               outer.completeExceptionally(fbEx);
             } else {

@@ -95,6 +95,7 @@ import net.kyori.adventure.nbt.StringBinaryTag;
 import net.kyori.adventure.text.Component;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.checkerframework.checker.nullness.qual.Nullable;
 
 /**
  * A special session handler that catches "last minute" disconnects. This version is to accommodate
@@ -319,7 +320,8 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
 
     if (serverConn.isSeamlessTransfer()) {
       final VelocityServerConnection existing = player.getConnectedServer();
-      final Map<String, byte[]> originFingerprints = existing != null ? existing.getRegistryFingerprints() : null;
+      final Map<String, byte[]> originFingerprints =
+          resolveOriginRegistryFingerprints(existing, serverConn);
       final List<String> mismatches = findRegistryMismatches(originFingerprints, targetFingerprints);
       if (!mismatches.isEmpty()) {
         logger.warn("[Quicksilver] Registry fingerprint mismatch on seamless transfer for {} -> {} "
@@ -543,7 +545,17 @@ public class ConfigSessionHandler implements MinecraftSessionHandler {
     }
   }
 
-  private static List<String> findRegistryMismatches(
+  public static @Nullable Map<String, byte[]> resolveOriginRegistryFingerprints(
+      final @Nullable VelocityServerConnection existing,
+      final VelocityServerConnection incoming
+  ) {
+    if (existing != null) {
+      return existing.getRegistryFingerprints();
+    }
+    return incoming != null ? incoming.getOriginRegistryFingerprints() : null;
+  }
+
+  public static List<String> findRegistryMismatches(
       final Map<String, byte[]> origin,
       final Map<String, byte[]> target
   ) {

@@ -270,6 +270,7 @@ public class AuthSessionHandler implements MinecraftSessionHandler {
         final Optional<RegisteredServer> routed = server.getServer(routedName.get());
         if (routed.isPresent()) {
           initialFromConfig = routed;
+          qsRouter.recordInitialRouteSelection(routedName.get());
         }
       }
     }

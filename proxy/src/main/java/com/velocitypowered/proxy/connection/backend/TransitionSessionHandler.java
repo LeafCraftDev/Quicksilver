@@ -94,7 +94,9 @@ public class TransitionSessionHandler implements MinecraftSessionHandler {
     final ConnectedPlayer player = serverConn.getPlayer();
     final VelocityServerConnection existingConnection = player.getConnectedServer();
     final boolean seamlessTransfer = serverConn.isSeamlessTransfer();
-    final Integer previousEntityId = existingConnection != null ? existingConnection.getEntityId() : null;
+    final Integer previousEntityId = existingConnection != null
+        ? existingConnection.getEntityId()
+        : serverConn.getOriginEntityId();
     serverConn.setEntityId(packet.getEntityId());
 
     if (existingConnection != null) {

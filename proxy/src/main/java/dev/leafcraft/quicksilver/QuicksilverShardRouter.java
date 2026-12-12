@@ -44,8 +44,10 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.ToIntFunction;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -67,6 +69,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   private static final double TWO_POW_53 = (double) (1L << 53);
   private static final double MAX_STRICT_UNIT = Math.nextDown(1.0D);
   private static final int SUPER_REGION_SIZE = 4;
+  private static final int HANDOFF_COOLDOWN_PRUNE_THRESHOLD = 1_024;
 
   /**
    * Key for an epoch-fenced region lease entry, scoped by multi-realm {@code serverGroup}
@@ -135,7 +138,10 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   private final QuicksilverConfig config;
   private final HandoffExecutor handoffExecutor;
   private final ServerRegistrar serverRegistrar;
+  private final ToIntFunction<String> liveConnectedPlayersLookup;
   private final LongSupplier clockMillis;
+  private final ConcurrentHashMap<String, AtomicInteger> pendingLoginsSinceHeartbeat =
+      new ConcurrentHashMap<>();
   private final ConcurrentHashMap<LeaseKey, QuicksilverLshdCodec.LeaseSync> leases =
       new ConcurrentHashMap<>();
   private final ConcurrentHashMap<LeaseKey, QuicksilverLshdCodec.CrowdOffloadSync>
@@ -173,6 +179,9 @@ public final class QuicksilverShardRouter implements AutoCloseable {
         config,
         createVelocityExecutor(Objects.requireNonNull(server, "server")),
         createVelocityServerRegistrar(server),
+        serverName -> server.getServer(serverName)
+            .map(s -> s.getPlayersConnected().size())
+            .orElse(0),
         System::currentTimeMillis
     );
   }
@@ -190,7 +199,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       final LongSupplier clockMillis
   ) {
     this(config, handoffExecutor, (ignoredName, ignoredAddr) -> {
-    }, clockMillis);
+    }, ignored -> 0, clockMillis);
   }
 
   /**
@@ -207,9 +216,31 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       final ServerRegistrar serverRegistrar,
       final LongSupplier clockMillis
   ) {
+    this(config, handoffExecutor, serverRegistrar, ignored -> 0, clockMillis);
+  }
+
+  /**
+   * Creates a router with injectable handoff executor, dynamic server registrar, live connected
+   * player lookup, and clock.
+   *
+   * @param config                     validated Quicksilver configuration
+   * @param handoffExecutor            handoff executor seam
+   * @param serverRegistrar            dynamic backend registration seam
+   * @param liveConnectedPlayersLookup live per-server connected player count lookup
+   * @param clockMillis                monotonic/wall clock in milliseconds
+   */
+  public QuicksilverShardRouter(
+      final QuicksilverConfig config,
+      final HandoffExecutor handoffExecutor,
+      final ServerRegistrar serverRegistrar,
+      final ToIntFunction<String> liveConnectedPlayersLookup,
+      final LongSupplier clockMillis
+  ) {
     this.config = Objects.requireNonNull(config, "config");
     this.handoffExecutor = Objects.requireNonNull(handoffExecutor, "handoffExecutor");
     this.serverRegistrar = Objects.requireNonNull(serverRegistrar, "serverRegistrar");
+    this.liveConnectedPlayersLookup =
+        Objects.requireNonNull(liveConnectedPlayersLookup, "liveConnectedPlayersLookup");
     this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
     this.chunkFanOutStore = config.chunkFanoutDedupEnabled()
         ? new QuicksilverChunkFanOutStore()
@@ -419,6 +450,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       return false;
     }
     this.shardHeartbeats.put(heartbeat.nodeId(), new ShardHeartbeatState(heartbeat, now));
+    this.pendingLoginsSinceHeartbeat.remove(this.config.resolveServerName(heartbeat.nodeId()));
     this.shardServerGroups.put(heartbeat.nodeId(), normalizeServerGroup(heartbeat.serverGroup()));
     final int state = heartbeat.isDraining()
         ? QuicksilverLshdCodec.MEMBER_STATE_DRAINING
@@ -635,6 +667,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       this.membershipEpoch.incrementAndGet();
       this.broadcastMembershipGossip();
     }
+    this.pruneExpiredHandoffCooldowns();
     return newlySuspect;
   }
 
@@ -1000,6 +1033,34 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   }
 
   /**
+   * Records that an incoming login was dispatched to {@code serverName} so subsequent logins
+   * arriving within the {@code 0x1D} heartbeat interval account for in-flight population and
+   * avoid blind single-shard burst overshoot ({@code goldleaf-ADR-036} §3.3.2).
+   *
+   * @param serverName Velocity backend server name selected for initial login
+   */
+  public void recordInitialRouteSelection(final @Nullable String serverName) {
+    if (serverName == null || serverName.isBlank()) {
+      return;
+    }
+    this.pendingLoginsSinceHeartbeat
+        .computeIfAbsent(serverName, ignored -> new AtomicInteger())
+        .incrementAndGet();
+  }
+
+  private int effectivePlayerCount(
+      final String shardId,
+      final QuicksilverLshdCodec.@Nullable ShardHeartbeatLoad hb
+  ) {
+    final String serverName = this.config.resolveServerName(shardId);
+    final int hbPlayers = hb != null ? Math.max(0, hb.activePlayers()) : 0;
+    final int livePlayers = Math.max(0, this.liveConnectedPlayersLookup.applyAsInt(serverName));
+    final AtomicInteger pending = this.pendingLoginsSinceHeartbeat.get(serverName);
+    final int pendingCount = pending != null ? Math.max(0, pending.get()) : 0;
+    return Math.max(livePlayers, hbPlayers + pendingCount);
+  }
+
+  /**
    * Resolves the owning Velocity server name for a region section strictly within
    * {@code serverGroup} ({@code goldleaf-ADR-036} §3.9.4, §3.10).
    */
@@ -1016,13 +1077,14 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     final QuicksilverLshdCodec.LeaseSync lease = this.leases.get(leaseKey);
     if (lease != null && (lease.expiresAtMillis() == 0L || lease.expiresAtMillis() > now)) {
       final String ownerId = lease.ownerShardId();
-      if (this.isShardHealthyAndUnsaturated(ownerId)) {
-        return Optional.of(this.config.resolveServerName(ownerId));
-      }
-      final Optional<String> crowdOffload =
-          this.selectCrowdOffloadShard(leaseKey, lease, preferredLocaleGroup, now);
+      final boolean ownerHealthyAndUnsaturated = this.isShardHealthyAndUnsaturated(ownerId);
+      final Optional<String> crowdOffload = this.selectCrowdOffloadShard(
+          leaseKey, lease, preferredLocaleGroup, now, ownerHealthyAndUnsaturated);
       if (crowdOffload.isPresent()) {
         return Optional.of(this.config.resolveServerName(crowdOffload.get()));
+      }
+      if (ownerHealthyAndUnsaturated) {
+        return Optional.of(this.config.resolveServerName(ownerId));
       }
       final Optional<String> preferred =
           this.selectPreferredActiveShardId(preferredLocaleGroup, null, normGroup);
@@ -1066,7 +1128,8 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       final LeaseKey leaseKey,
       final QuicksilverLshdCodec.LeaseSync lease,
       final String preferredLocaleGroup,
-      final long now
+      final long now,
+      final boolean ownerHealthyAndUnsaturated
   ) {
     final QuicksilverLshdCodec.CrowdOffloadSync roster = this.crowdOffloadRosters.get(leaseKey);
     if (roster == null) {
@@ -1080,35 +1143,54 @@ public final class QuicksilverShardRouter implements AutoCloseable {
         || lease.leaseEpoch() != roster.leaseEpoch()) {
       return Optional.empty();
     }
+    final ShardHeartbeatState ownerHbState = this.shardHeartbeats.get(lease.ownerShardId());
+    final int ownerEffectivePlayers = this.effectivePlayerCount(
+        lease.ownerShardId(),
+        ownerHbState != null ? ownerHbState.heartbeat() : null
+    );
     final String normLocale = normalizeLocale(preferredLocaleGroup);
     final boolean hasLocalePref = !"global".equals(normLocale);
     String bestSamePop = null;
     double bestSamePopHeadroom = Double.NEGATIVE_INFINITY;
+    int bestSamePopPlayers = Integer.MAX_VALUE;
     String bestGlobal = null;
     double bestGlobalHeadroom = Double.NEGATIVE_INFINITY;
+    int bestGlobalPlayers = Integer.MAX_VALUE;
     for (final String shardId : roster.offloadShardIds()) {
       if (this.isShardDraining(shardId) || this.isShardSuspect(shardId)) {
         continue;
       }
       final ShardHeartbeatState hbState = this.shardHeartbeats.get(shardId);
-      final int players = hbState != null ? hbState.heartbeat().activePlayers() : 0;
+      final QuicksilverLshdCodec.ShardHeartbeatLoad hb = hbState != null ? hbState.heartbeat() : null;
+      final int players = this.effectivePlayerCount(shardId, hb);
       if (players >= roster.maxPlayersPerOffload()) {
         continue;
       }
-      final double mspt = hbState != null ? hbState.heartbeat().msptMeanMicros() / 1_000.0D : 0.0D;
-      final int weightMilli = hbState != null ? hbState.heartbeat().capacityWeightMilli() : 1_000;
+      if (ownerHealthyAndUnsaturated && players >= ownerEffectivePlayers) {
+        continue;
+      }
+      final double mspt = hb != null ? hb.msptMeanMicros() / 1_000.0D : 0.0D;
+      final int weightMilli = hb != null ? hb.capacityWeightMilli() : 1_000;
       final double headroom = ((roster.maxPlayersPerOffload() - players) * (weightMilli / 1_000.0D))
           - (mspt * 2.0D);
-      final String shardLocale = hbState != null
-          ? normalizeLocale(hbState.heartbeat().localeGroup())
+      final String shardLocale = hb != null
+          ? normalizeLocale(hb.localeGroup())
           : "global";
       if (hasLocalePref && normLocale.equals(shardLocale) && headroom > bestSamePopHeadroom) {
         bestSamePopHeadroom = headroom;
         bestSamePop = shardId;
+        bestSamePopPlayers = players;
       }
       if (headroom > bestGlobalHeadroom) {
         bestGlobalHeadroom = headroom;
         bestGlobal = shardId;
+        bestGlobalPlayers = players;
+      }
+    }
+    if (bestSamePop != null && bestGlobal != null && !bestSamePop.equals(bestGlobal)) {
+      final int halfCap = Math.max(1, roster.maxPlayersPerOffload() / 2);
+      if (bestSamePopPlayers >= halfCap && (bestSamePopPlayers - bestGlobalPlayers) >= 24) {
+        return Optional.of(bestGlobal);
       }
     }
     return Optional.ofNullable(bestSamePop != null ? bestSamePop : bestGlobal);
@@ -1383,7 +1465,8 @@ public final class QuicksilverShardRouter implements AutoCloseable {
         this.config.msptSoftCeiling()
     );
     final double msptMean = hb.msptMeanMicros() / 1_000.0D;
-    return hb.activePlayers() >= effectivePlayerCap || msptMean >= effectiveMsptCeiling;
+    final int effectivePlayers = this.effectivePlayerCount(hb.nodeId(), hb);
+    return effectivePlayers >= effectivePlayerCap || msptMean >= effectiveMsptCeiling;
   }
 
   private Optional<String> selectPreferredActiveShardId(
@@ -1448,7 +1531,10 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       if (requireUnsaturated && this.isHeartbeatSaturated(hb)) {
         continue;
       }
-      final double score = hb.computeLoadScore();
+      final int effectivePlayers = this.effectivePlayerCount(hb.nodeId(), hb);
+      final double pendingDelta = Math.max(0, effectivePlayers - hb.activePlayers());
+      final double score = hb.computeLoadScore()
+          + (pendingDelta / Math.max(1.0D, Math.min(hb.softPlayerCap(), this.config.softPlayerCap())));
       if (bestShardId == null
           || score < bestScore
           || (Double.compare(score, bestScore) == 0
@@ -1493,14 +1579,22 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     }
     final UUID playerId = handoff.playerId();
     final long now = this.clockMillis.getAsLong();
-    final Long previous = this.lastHandoffMillis.get(playerId);
-    if (previous != null && (now - previous) < this.config.handoffCooldownMs()) {
-      return false;
+    final long cooldownMs = this.config.handoffCooldownMs();
+    if (cooldownMs > 0L) {
+      final Long previous = this.lastHandoffMillis.get(playerId);
+      if (previous != null && (now - previous) < cooldownMs) {
+        return false;
+      }
     }
     if (!this.inFlightHandoffs.add(playerId)) {
       return false;
     }
-    this.lastHandoffMillis.put(playerId, now);
+    if (cooldownMs > 0L) {
+      if (this.lastHandoffMillis.size() >= HANDOFF_COOLDOWN_PRUNE_THRESHOLD) {
+        this.pruneExpiredHandoffCooldowns();
+      }
+      this.lastHandoffMillis.put(playerId, now);
+    }
     final String targetServerName = this.config.resolveServerName(handoff.targetShardId());
     try {
       this.handoffExecutor.executeHandoff(
@@ -1532,6 +1626,142 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     return this.inFlightHandoffs.size();
   }
 
+  /**
+   * Returns the current number of tracked per-player handoff cooldown entries ({@code S-002}).
+   *
+   * @return number of tracked cooldown timestamps
+   */
+  public int getTrackedHandoffCooldownCount() {
+    return this.lastHandoffMillis.size();
+  }
+
+  /**
+   * Evicts per-player handoff cooldown state when a player disconnects ({@code S-002}).
+   *
+   * @param playerId disconnected player UUID
+   */
+  public void onPlayerDisconnected(final @Nullable UUID playerId) {
+    if (playerId != null) {
+      this.lastHandoffMillis.remove(playerId);
+    }
+  }
+
+  /**
+   * Evicts expired per-player handoff cooldown entries whose cooldown window has elapsed so
+   * long-running proxies do not retain unbounded entries after player churn ({@code S-002}).
+   *
+   * @return number of expired entries evicted
+   */
+  public int pruneExpiredHandoffCooldowns() {
+    final long now = this.clockMillis.getAsLong();
+    final long cooldownMs = this.config.handoffCooldownMs();
+    int evicted = 0;
+    for (final Map.Entry<UUID, Long> entry : this.lastHandoffMillis.entrySet()) {
+      final Long recordedAt = entry.getValue();
+      if (recordedAt != null && (now - recordedAt) >= cooldownMs) {
+        if (this.lastHandoffMillis.remove(entry.getKey(), recordedAt)) {
+          evicted++;
+        }
+      }
+    }
+    return evicted;
+  }
+
+  /**
+   * Immutable runtime telemetry snapshot for {@link QuicksilverChunkFanOutStore} and router state
+   * ({@code quicksilver-ADR-001}, {@code S-002}).
+   */
+  public record FanOutMetricsSnapshot(
+      boolean enabled,
+      long acquires,
+      long fanOutDedupHits,
+      long digestRefHits,
+      long digestRefMisses,
+      long viewStitchSkips,
+      long releases,
+      int activeSharedChunks,
+      int activePlayers,
+      int activeLeases,
+      int inFlightHandoffs,
+      int activeCrowdOffloadZones
+  ) {
+    /**
+     * Serializes this snapshot to a compact single-line JSON object for live benchmark scrapers.
+     *
+     * @return single-line JSON representation
+     */
+    public String toJson() {
+      return "{"
+          + "\"enabled\":" + this.enabled
+          + ",\"acquires\":" + this.acquires
+          + ",\"fanOutDedupHits\":" + this.fanOutDedupHits
+          + ",\"digestRefHits\":" + this.digestRefHits
+          + ",\"digestRefMisses\":" + this.digestRefMisses
+          + ",\"viewStitchSkips\":" + this.viewStitchSkips
+          + ",\"releases\":" + this.releases
+          + ",\"activeSharedChunks\":" + this.activeSharedChunks
+          + ",\"activePlayers\":" + this.activePlayers
+          + ",\"activeLeases\":" + this.activeLeases
+          + ",\"inFlightHandoffs\":" + this.inFlightHandoffs
+          + ",\"activeCrowdOffloadZones\":" + this.activeCrowdOffloadZones
+          + "}";
+    }
+  }
+
+  /**
+   * Captures a non-destructive live snapshot of {@link QuicksilverChunkFanOutStore} and router
+   * counters without requiring proxy shutdown.
+   *
+   * @return live telemetry snapshot
+   */
+  public FanOutMetricsSnapshot snapshotFanOutMetrics() {
+    final QuicksilverChunkFanOutStore store = this.chunkFanOutStore;
+    if (store == null) {
+      return new FanOutMetricsSnapshot(
+          false,
+          0L, 0L, 0L, 0L, 0L, 0L,
+          0, 0,
+          this.leases.size(),
+          this.inFlightHandoffs.size(),
+          this.crowdOffloadRosters.size()
+      );
+    }
+    return new FanOutMetricsSnapshot(
+        true,
+        store.totalAcquires(),
+        store.fanOutDedupHits(),
+        store.digestRefHits(),
+        store.digestRefMisses(),
+        store.viewStitchSkips(),
+        store.totalReleases(),
+        store.activeSharedChunkCount(),
+        store.activePlayerCount(),
+        this.leases.size(),
+        this.inFlightHandoffs.size(),
+        this.crowdOffloadRosters.size()
+    );
+  }
+
+  /**
+   * Formats live fan-out and router telemetry as a single-line JSON string.
+   *
+   * @return single-line JSON metrics string
+   */
+  public String formatFanOutMetricsJson() {
+    return this.snapshotFanOutMetrics().toJson();
+  }
+
+  /**
+   * Emits a parseable {@code [Quicksilver-Metrics] <json>} log line and returns the JSON payload.
+   *
+   * @return single-line JSON metrics string
+   */
+  public String logFanOutMetricsSnapshot() {
+    final String json = this.formatFanOutMetricsJson();
+    LOGGER.info("[Quicksilver-Metrics] {}", json);
+    return json;
+  }
+
   @Override
   public void close() {
     final ScheduledExecutorService exec = this.gossipExecutor;
@@ -1561,6 +1791,8 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       this.globalTabListManager.clear();
     }
     this.inFlightHandoffs.clear();
+    this.lastHandoffMillis.clear();
+    this.pendingLoginsSinceHeartbeat.clear();
   }
 
   private static ServerRegistrar createVelocityServerRegistrar(final VelocityServer server) {

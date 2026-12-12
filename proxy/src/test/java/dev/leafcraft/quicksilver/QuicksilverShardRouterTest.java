@@ -480,4 +480,157 @@ class QuicksilverShardRouterTest {
       }
     }
   }
+
+  @Test
+  void seamlessCrashFailoverResolvesOriginRegistryFingerprintsWhenConnectedServerCleared() {
+    final Map<String, byte[]> originDigests = Map.of(
+        "minecraft:dimension_type", new byte[]{1, 2, 3, 4},
+        "minecraft:worldgen/biome", new byte[]{5, 6, 7, 8}
+    );
+    final Map<String, byte[]> matchingTarget = Map.of(
+        "minecraft:dimension_type", new byte[]{1, 2, 3, 4},
+        "minecraft:worldgen/biome", new byte[]{5, 6, 7, 8}
+    );
+    final Map<String, byte[]> mismatchedTarget = Map.of(
+        "minecraft:dimension_type", new byte[]{1, 2, 3, 4},
+        "minecraft:worldgen/biome", new byte[]{9, 9, 9, 9}
+    );
+
+    final com.velocitypowered.proxy.connection.backend.VelocityServerConnection incoming =
+        new com.velocitypowered.proxy.connection.backend.VelocityServerConnection(
+            null, null, null, null);
+    incoming.setSeamlessTransfer(true);
+    incoming.setOriginRegistryFingerprints(originDigests);
+    incoming.setOriginEntityId(777);
+
+    // When connectedServer is null (SIGKILL crash failover), origin fingerprints fall back to incoming.
+    final Map<String, byte[]> resolved =
+        com.velocitypowered.proxy.connection.backend.ConfigSessionHandler
+            .resolveOriginRegistryFingerprints(null, incoming);
+    assertEquals(originDigests, resolved);
+    assertEquals(777, incoming.getOriginEntityId());
+    assertTrue(com.velocitypowered.proxy.connection.backend.ConfigSessionHandler
+        .findRegistryMismatches(resolved, matchingTarget).isEmpty());
+    assertEquals(List.of("minecraft:worldgen/biome"),
+        com.velocitypowered.proxy.connection.backend.ConfigSessionHandler
+            .findRegistryMismatches(resolved, mismatchedTarget));
+
+    // When origin fingerprints are absent, fail closed (S-004).
+    final com.velocitypowered.proxy.connection.backend.VelocityServerConnection unprimed =
+        new com.velocitypowered.proxy.connection.backend.VelocityServerConnection(
+            null, null, null, null);
+    assertEquals(List.of("origin=null"),
+        com.velocitypowered.proxy.connection.backend.ConfigSessionHandler.findRegistryMismatches(
+            com.velocitypowered.proxy.connection.backend.ConfigSessionHandler
+                .resolveOriginRegistryFingerprints(null, unprimed),
+            matchingTarget));
+  }
+
+  @Test
+  void crowdOffloadBalancesBurstAcrossPrimaryAndOffloadsUsingPendingRouteAccounting() {
+    final AtomicLong clock = new AtomicLong(1_000_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "shard-a", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-na", "na-east", "",
+        List.of(), 100, 40.0D, 2_000L, 10_000L);
+
+    try (QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get)) {
+      // Primary shard-a has 30 players (unsaturated < 100) and active 0x1E roster [shard-b, shard-c].
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-a", "na-east", "10.0.0.1", 25571, "10.0.0.1", 25591,
+          0L, 1L, 18_000, 22_000, 30, 1, 10_000L, 1_000, 100, 40_000, 0, 1_000_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-b", "na-east", "10.0.0.2", 25572, "10.0.0.2", 25592,
+          0L, 1L, 4_000, 5_000, 0, 0, 10_000L, 1_000, 100, 40_000, 0, 1_000_000L)));
+      assertTrue(router.onShardHeartbeat(new QuicksilverLshdCodec.ShardHeartbeatLoad(
+          "shard-c", "eu-west", "10.0.0.3", 25573, "10.0.0.3", 25593,
+          0L, 1L, 4_000, 5_000, 0, 0, 10_000L, 1_000, 100, 40_000, 0, 1_000_000L)));
+
+      router.onLeaseSync(new QuicksilverLshdCodec.LeaseSync(
+          "minecraft:overworld", 0, 0, "shard-a", 1L, 1_060_000L));
+      assertTrue(router.onCrowdOffloadSync(new QuicksilverLshdCodec.CrowdOffloadSync(
+          "minecraft:overworld", 0, 0, "shard-a", 1L, 100, 1_060_000L,
+          List.of("shard-b", "shard-c"), QuicksilverLshdCodec.TOPOLOGY_STAR_AGGREGATOR, "", 0,
+          1_000_000L)));
+
+      // Simulate a 210-player burst arriving between 2-second 0x1D heartbeats (total 240 with shard-a's 30).
+      final Map<String, Integer> assigned = new java.util.HashMap<>();
+      assigned.put("shard-a", 30);
+      assigned.put("shard-b", 0);
+      assigned.put("shard-c", 0);
+      for (int i = 0; i < 210; i++) {
+        final String target = router.resolveServerForSection("minecraft:overworld", 0, 0, "na-east")
+            .orElseThrow();
+        router.recordInitialRouteSelection(target);
+        assigned.merge(target, 1, Integer::sum);
+      }
+
+      // Every shard must receive substantial load instead of piling >100 onto shard-a.
+      assertTrue(assigned.get("shard-a") <= 100,
+          "shard-a must not overshoot softPlayerCap during burst: " + assigned);
+      assertTrue(assigned.get("shard-b") >= 60,
+          "shard-b must receive balanced crowd-offload share: " + assigned);
+      assertTrue(assigned.get("shard-c") >= 50,
+          "shard-c must receive spillover once same-PoP shard-b exceeds 50% cap: " + assigned);
+    }
+  }
+
+  @Test
+  void handoffCooldownEntriesAreEvictedOnSweepDisconnectThresholdAndClose() {
+    final AtomicLong clock = new AtomicLong(2_000_000L);
+    final QuicksilverConfig config = new QuicksilverConfig(
+        true, "127.0.0.1", 0, 1_000L, 4_000L, true, "shard-a", Map.of(),
+        false, "mesh-secret", 5_000L, "proxy-na", "na-east", "",
+        List.of(), 100, 40.0D, 2_000L, 10_000L);
+
+    final QuicksilverShardRouter router = new QuicksilverShardRouter(
+        config, (id, srv, timeout, fb) -> CompletableFuture.completedFuture(true), clock::get);
+    try {
+      final UUID p1 = UUID.randomUUID();
+      final UUID p2 = UUID.randomUUID();
+      final UUID p3 = UUID.randomUUID();
+
+      assertTrue(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", p1, "shard-a", "shard-b", 0, 0)));
+      assertTrue(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", p2, "shard-a", "shard-b", 0, 0)));
+      assertEquals(2, router.getTrackedHandoffCooldownCount());
+
+      // Active cooldown must still throttle p1 before expiry.
+      assertFalse(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", p1, "shard-b", "shard-a", 0, 0)));
+
+      // Explicit disconnect evicts p1 immediately (S-002).
+      router.onPlayerDisconnected(p1);
+      assertEquals(1, router.getTrackedHandoffCooldownCount());
+
+      // Advance past cooldown and dispatch p3 so p2 is expired while p3 is still active.
+      clock.addAndGet(1_200L);
+      assertTrue(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", p3, "shard-a", "shard-b", 0, 0)));
+      assertEquals(2, router.getTrackedHandoffCooldownCount());
+
+      // Periodic sweepSuspectShards() must evict expired p2 while keeping active p3.
+      router.sweepSuspectShards();
+      assertEquals(1, router.getTrackedHandoffCooldownCount());
+      assertFalse(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", p3, "shard-b", "shard-a", 0, 0)));
+
+      // High-churn burst above threshold lazily prunes expired entries even without sweep.
+      for (int i = 0; i < 1_024; i++) {
+        assertTrue(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+            "minecraft:overworld", UUID.randomUUID(), "shard-a", "shard-b", 0, 0)));
+      }
+      clock.addAndGet(1_200L);
+      assertTrue(router.onPlayerHandoff(new QuicksilverLshdCodec.PlayerHandoff(
+          "minecraft:overworld", UUID.randomUUID(), "shard-a", "shard-b", 0, 0)));
+      assertEquals(1, router.getTrackedHandoffCooldownCount(),
+          "Lazy threshold prune must evict expired cooldowns during high churn (S-002)");
+    } finally {
+      router.close();
+    }
+    assertEquals(0, router.getTrackedHandoffCooldownCount(),
+        "close() must clear all handoff cooldown tracking entries (S-002)");
+  }
 }

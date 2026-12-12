@@ -116,12 +116,24 @@ public class LoginSessionHandler implements MinecraftSessionHandler {
       }
       final QuicksilverConfig qsConfig = qsRouter.getConfig();
       final ConnectedPlayer player = serverConn.getPlayer();
+      int originEntityId = QuicksilverProxyTagCodec.NO_ORIGIN_ENTITY_ID;
+      final Integer connOriginId = serverConn.getOriginEntityId();
+      if (connOriginId != null && connOriginId > 0) {
+        originEntityId = connOriginId;
+      } else {
+        final VelocityServerConnection currentBackend = player.getConnectedServer();
+        if (currentBackend != null && currentBackend.getEntityId() != null
+            && currentBackend.getEntityId() > 0) {
+          originEntityId = currentBackend.getEntityId();
+        }
+      }
       try {
         final byte[] encoded = QuicksilverProxyTagCodec.encode(
             qsConfig.proxyId(),
             qsConfig.localeGroup(),
             player.getUniqueId(),
             System.currentTimeMillis(),
+            originEntityId,
             qsConfig.clusterSecret()
         );
         mc.write(new LoginPluginResponsePacket(

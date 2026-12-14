@@ -74,6 +74,8 @@ import com.velocitypowered.proxy.protocol.util.DeferredByteBufHolder;
 import com.velocitypowered.proxy.protocol.util.PluginMessageUtil;
 import dev.leafcraft.quicksilver.QuicksilverChunkFanOutStore;
 import dev.leafcraft.quicksilver.QuicksilverChunkRefCodec;
+import dev.leafcraft.quicksilver.QuicksilverEntityFanOutCodec;
+import dev.leafcraft.quicksilver.QuicksilverEntityFanOutRouter;
 import dev.leafcraft.quicksilver.QuicksilverShardRouter;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufUtil;
@@ -158,6 +160,19 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
       serverMc.write(new PluginMessagePacket(
           QuicksilverChunkRefCodec.CHANNEL,
           QuicksilverChunkRefCodec.encodeCapabilityHello()
+      ));
+    }
+    if (qsRouter != null && qsRouter.getEntityFanOutRouter() != null
+        && playerConnection.getProtocolVersion().noLessThan(ProtocolVersion.MINECRAFT_26_3)) {
+      qsRouter.getEntityFanOutRouter().registerConnection(
+          serverConn.getServerInfo().getName(),
+          serverConn.getPlayer().getUniqueId(),
+          playerConnection
+      );
+      serverMc.write(new PluginMessagePacket(
+          QuicksilverEntityFanOutCodec.CHANNEL,
+          QuicksilverEntityFanOutCodec.encodeCapabilityHello(
+              QuicksilverEntityFanOutCodec.DEFAULT_MAX_WAVE_BYTES, (byte) 0x01)
       ));
     }
   }
@@ -354,6 +369,15 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   public boolean handle(PluginMessagePacket packet) {
     if (QuicksilverChunkRefCodec.CHANNEL.equals(packet.getChannel())) {
       handleQuicksilverChunkRef(packet);
+      return true;
+    }
+    if (QuicksilverEntityFanOutCodec.CHANNEL.equals(packet.getChannel())) {
+      final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
+      final QuicksilverEntityFanOutRouter efRouter =
+          qsRouter != null ? qsRouter.getEntityFanOutRouter() : null;
+      if (efRouter != null) {
+        efRouter.handleBackendFrame(serverConn.getServerInfo().getName(), packet.content());
+      }
       return true;
     }
 
@@ -790,6 +814,13 @@ public class BackendPlaySessionHandler implements MinecraftSessionHandler {
   @Override
   public void disconnected() {
     serverConn.getServer().removePlayer(serverConn.getPlayer());
+    final QuicksilverShardRouter qsRouterDisc = server.getQuicksilverShardRouter();
+    if (qsRouterDisc != null && qsRouterDisc.getEntityFanOutRouter() != null) {
+      qsRouterDisc.getEntityFanOutRouter().unregisterViewerFromShard(
+          serverConn.getServerInfo().getName(),
+          serverConn.getPlayer().getUniqueId()
+      );
+    }
     if (!serverConn.isGracefulDisconnect()) {
       final QuicksilverShardRouter qsRouter = server.getQuicksilverShardRouter();
       final QuicksilverChunkFanOutStore fanOut =

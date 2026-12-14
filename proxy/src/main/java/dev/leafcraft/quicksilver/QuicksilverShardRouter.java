@@ -164,6 +164,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
   private final Set<UUID> inFlightHandoffs = ConcurrentHashMap.newKeySet();
   private final ConcurrentHashMap<UUID, Long> lastHandoffMillis = new ConcurrentHashMap<>();
   private final @Nullable QuicksilverChunkFanOutStore chunkFanOutStore;
+  private final @Nullable QuicksilverEntityFanOutRouter entityFanOutRouter;
   private final @Nullable QuicksilverGlobalTabListManager globalTabListManager;
   private volatile @Nullable QuicksilverLshdListener listener;
   private volatile @Nullable ScheduledExecutorService gossipExecutor;
@@ -244,6 +245,9 @@ public final class QuicksilverShardRouter implements AutoCloseable {
     this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
     this.chunkFanOutStore = config.chunkFanoutDedupEnabled()
         ? new QuicksilverChunkFanOutStore()
+        : null;
+    this.entityFanOutRouter = config.enabled()
+        ? new QuicksilverEntityFanOutRouter()
         : null;
     this.globalTabListManager = (config.enabled() && config.globalTabListEnabled())
         ? new QuicksilverGlobalTabListManager()
@@ -335,6 +339,16 @@ public final class QuicksilverShardRouter implements AutoCloseable {
    */
   public @Nullable QuicksilverChunkFanOutStore getChunkFanOutStore() {
     return this.chunkFanOutStore;
+  }
+
+  /**
+   * Returns the proxy-side hotspot entity broadcast fan-out router when sharding is enabled,
+   * or {@code null} when disabled.
+   *
+   * @return active entity fan-out router, or {@code null}
+   */
+  public @Nullable QuicksilverEntityFanOutRouter getEntityFanOutRouter() {
+    return this.entityFanOutRouter;
   }
 
   /**
@@ -1172,7 +1186,7 @@ public final class QuicksilverShardRouter implements AutoCloseable {
       final double mspt = hb != null ? hb.msptMeanMicros() / 1_000.0D : 0.0D;
       final int weightMilli = hb != null ? hb.capacityWeightMilli() : 1_000;
       final double headroom = ((roster.maxPlayersPerOffload() - players) * (weightMilli / 1_000.0D))
-          - (mspt * 2.0D);
+          - (mspt * 0.25D);
       final String shardLocale = hb != null
           ? normalizeLocale(hb.localeGroup())
           : "global";
@@ -1786,6 +1800,18 @@ public final class QuicksilverShardRouter implements AutoCloseable {
           this.chunkFanOutStore.totalReleases()
       );
       this.chunkFanOutStore.close();
+    }
+    if (this.entityFanOutRouter != null) {
+      LOGGER.info(
+          "[Quicksilver-EntityFanOut] Shutdown metrics: waves={}, packetsDelivered={}, "
+              + "bytesFromShards={}, bytesToClients={}, malformed={}",
+          this.entityFanOutRouter.wavesReceived(),
+          this.entityFanOutRouter.packetsDelivered(),
+          this.entityFanOutRouter.bytesReceivedFromShards(),
+          this.entityFanOutRouter.bytesFannedOutToClients(),
+          this.entityFanOutRouter.malformedFrames()
+      );
+      this.entityFanOutRouter.close();
     }
     if (this.globalTabListManager != null) {
       this.globalTabListManager.clear();
